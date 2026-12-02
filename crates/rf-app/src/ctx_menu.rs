@@ -170,6 +170,9 @@ impl FolderView {
         let send_to = !background && send_to_fits(&items, cx);
         let drives = if send_to { self.send_to_drives(cx) } else { Vec::new() };
         let send_items = items.clone();
+        // the selection's and the folder's names, which programs write into their commands ("Compress to "Song.zip""): taken out
+        // where commands are hidden one by one, so a command is the same one whatever it is given
+        let names = variable_names(&items, &dir);
         // the packaged apps' commands of Windows 11's new menu (issue 107), read on the worker with their icons
         let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         // a menu prepared while the pointer rested on these same items is used as it is (Settings › "Prepare the menu ahead"); any
@@ -200,7 +203,7 @@ impl FolderView {
                     }
                 };
                 let (open_with, own_later) = if open_with_later.is_some() { (None, own) } else { (Some(with_own_programs(&me, own, open_with)), Vec::new()) };
-                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu);
+                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
                 if let Pending::Ready(v) = &more {
                     remember_more(more_key.clone(), v.is_empty());
                 }
@@ -1545,7 +1548,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 ///
 /// Settings › Menu decides which of the two are listed (`program_commands`) and leaves out the commands hidden one by one
 /// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
-fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs) -> Pending {
+fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> Pending {
     use crate::settings::ProgramCommands;
     let prefer_classic = prefs.prefer_classic_commands;
     let ready = matches!(rest, Pending::Ready(_));
@@ -1554,14 +1557,14 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
         Pending::Ready(r) => r.to_vec(),
         _ => Vec::new(),
     };
-    note_seen(&items, CommandOrigin::NewMenu);
-    note_seen(&classic, CommandOrigin::Classic);
+    note_seen(&items, CommandOrigin::NewMenu, names);
+    note_seen(&classic, CommandOrigin::Classic, names);
     match prefs.program_commands {
         ProgramCommands::Both => {}
         ProgramCommands::NewMenu => classic.clear(),
         ProgramCommands::Classic => items.clear(),
     }
-    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&plain_title(&t)));
+    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0));
     items.retain(|it| !hidden(it));
     classic.retain(|it| !hidden(it));
     if items.is_empty() {
@@ -1655,15 +1658,57 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
-fn note_seen(items: &[Item], origin: CommandOrigin) {
+fn note_seen(items: &[Item], origin: CommandOrigin, names: &[String]) {
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         for it in items {
             if let Some(title) = item_title(it).filter(|t| !t.trim().is_empty()) {
-                seen.entry(plain_title(&title)).or_insert((title.replace('&', ""), origin));
+                let (key, shown) = command_key(&title, names);
+                seen.entry(key).or_insert((shown, origin));
             }
         }
     });
+}
+
+/// The names programs may write into their commands for these items: each one's file name and name without extension, and the
+/// folder's name (for several items), the longest first.
+fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = items
+        .iter()
+        .flat_map(|p| [p.file_name(), p.file_stem()])
+        .chain([dir.file_name()])
+        .flatten()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| n.chars().count() >= 2)
+        .collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    names
+}
+
+/// A command as it is hidden and listed: its name with the items' `names` it carries taken out ("Compress to "Song.zip"" →
+/// "Compress to "….zip""), also where the program cut one short with an ellipsis ("Extract to strata-engine-0.1.58-win..." →
+/// "Extract to …"). (Its key, compared as `plain_title` compares; the name as listed.)
+pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
+    const MARK: char = '\u{1}';
+    let mut t = title.replace('&', "");
+    for n in names {
+        if t.contains(n.as_str()) {
+            t = t.replace(n.as_str(), &MARK.to_string());
+            continue;
+        }
+        // a start of the name, of 6 characters or more, cut short with an ellipsis
+        let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
+        for &end in cuts.iter().rev() {
+            let start = &n[..end];
+            if let Some(found) = ["...", "…"].iter().map(|e| format!("{start}{e}")).find(|cut| t.contains(cut.as_str())) {
+                t = t.replace(&found, &MARK.to_string());
+                break;
+            }
+        }
+    }
+    let shown = t.replace(MARK, "…");
+    (plain_title(&shown), shown)
 }
 
 /// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
@@ -1751,16 +1796,33 @@ mod program_commands_tests {
         let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new() }];
         let classic = || Pending::Ready(Rc::new(vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::action("Extract here...", MenuIcon::None, |_, _| {})]));
         let mut prefs = MenuPrefs::default();
-        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Bandizip", "-", "&Hashes", "Extract here..."]);
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Bandizip", "-", "&Hashes", "Extract here..."]);
         prefs.program_commands = ProgramCommands::NewMenu;
-        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Bandizip"]);
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Bandizip"]);
         prefs.program_commands = ProgramCommands::Classic;
-        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["&Hashes", "Extract here..."]);
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["&Hashes", "Extract here..."]);
         // hidden one by one, whatever their access keys and ellipsis
         prefs.program_commands = ProgramCommands::Both;
         prefs.hidden_commands = vec![plain_title("Hashes"), plain_title("bandizip")];
-        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Extract here..."]);
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs, &[])), ["Extract here..."]);
         assert_eq!(plain_title("E&xtract here…"), "extract here");
+    }
+
+    #[test]
+    fn a_command_is_the_same_whatever_file_it_names() {
+        use super::{command_key, variable_names};
+        use std::path::{Path, PathBuf};
+        let song = variable_names(&[PathBuf::from(r"E:\Music\03. Dragon Valley.flac")], Path::new(r"E:\Music"));
+        let other = variable_names(&[PathBuf::from(r"C:\x\notes.txt")], Path::new(r"C:\x"));
+        assert_eq!(command_key("Comprimir a \"03. Dragon Valley.zip\"", &song), command_key("Comprimir a \"notes.zip\"", &other));
+        assert_eq!(command_key("Comprimir a \"03. Dragon Valley.zip\"", &song).1, "Comprimir a \"….zip\"");
+        // .zip and .7z stay two commands
+        assert_ne!(command_key("Comprimir a \"notes.zip\"", &other).0, command_key("Comprimir a \"notes.7z\"", &other).0);
+        // a name the program cut short
+        let long = variable_names(&[PathBuf::from(r"E:\strata-engine-0.1.58-windows-x86_64.tar.gz")], Path::new(r"E:\"));
+        assert_eq!(command_key("Extraer en strata-engine-0.1.58-win...\\", &long).1, "Extraer en …\\");
+        // a command without the item's name is left as it is
+        assert_eq!(command_key("&Hashes", &song), ("hashes".to_string(), "Hashes".to_string()));
     }
 }
 
