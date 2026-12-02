@@ -200,7 +200,7 @@ impl FolderView {
                     }
                 };
                 let (open_with, own_later) = if open_with_later.is_some() { (None, own) } else { (Some(with_own_programs(&me, own, open_with)), Vec::new()) };
-                let more = with_packaged(packaged, more, cx.global::<crate::settings::Settings>().menu.prefer_classic_commands);
+                let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu);
                 if let Pending::Ready(v) = &more {
                     remember_more(more_key.clone(), v.is_empty());
                 }
@@ -1542,15 +1542,32 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
 ///
 /// A program may register the same command in both menus (NanaZip: "NanaZip" twice, one under the other). It is listed once: the new
 /// menu's entry unless `prefer_classic` (the setting), then the classic one.
-fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefer_classic: bool) -> Pending {
-    if packaged.is_empty() {
-        return rest;
-    }
+///
+/// Settings › Menu decides which of the two are listed (`program_commands`) and leaves out the commands hidden one by one
+/// (`hidden_commands`); the commands of both are noted for that list ([`seen_commands`]).
+fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings::MenuPrefs) -> Pending {
+    use crate::settings::ProgramCommands;
+    let prefer_classic = prefs.prefer_classic_commands;
+    let ready = matches!(rest, Pending::Ready(_));
     let mut items = packaged_items(packaged);
     let mut classic: Vec<Item> = match &rest {
         Pending::Ready(r) => r.to_vec(),
         _ => Vec::new(),
     };
+    note_seen(&items, CommandOrigin::NewMenu);
+    note_seen(&classic, CommandOrigin::Classic);
+    match prefs.program_commands {
+        ProgramCommands::Both => {}
+        ProgramCommands::NewMenu => classic.clear(),
+        ProgramCommands::Classic => items.clear(),
+    }
+    let hidden = |it: &Item| item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&plain_title(&t)));
+    items.retain(|it| !hidden(it));
+    classic.retain(|it| !hidden(it));
+    if items.is_empty() {
+        // (what was not ready yet stays so: its rows come later)
+        return if ready { Pending::Ready(Rc::new(tidy_separators(classic))) } else { rest };
+    }
     if prefer_classic {
         inherit_twin_mnemonics(&mut classic, &items);
     } else {
@@ -1620,6 +1637,41 @@ fn inherit_twin_mnemonics(kept: &mut [Item], dropped: &[Item]) {
     }
 }
 
+/// A command's name as commands are compared and hidden by: without access keys, a trailing ellipsis or case.
+pub(crate) fn plain_title(s: &str) -> String {
+    s.replace('&', "").trim().trim_end_matches("...").trim_end_matches('…').trim().to_lowercase()
+}
+
+/// Which menu of Windows' a program's command comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CommandOrigin {
+    NewMenu,
+    Classic,
+}
+
+thread_local! {
+    /// The programs' commands seen in menus since rustyfiles started, by plain name: their name as shown and the menu they came from.
+    static SEEN: std::cell::RefCell<std::collections::BTreeMap<String, (String, CommandOrigin)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+fn note_seen(items: &[Item], origin: CommandOrigin) {
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        for it in items {
+            if let Some(title) = item_title(it).filter(|t| !t.trim().is_empty()) {
+                seen.entry(plain_title(&title)).or_insert((title.replace('&', ""), origin));
+            }
+        }
+    });
+}
+
+/// The programs' commands seen in menus since rustyfiles started (Settings › Menu lists them to be hidden): (plain name, name as
+/// shown, its menu), in plain name order.
+pub(crate) fn seen_commands() -> Vec<(String, String, CommandOrigin)> {
+    SEEN.with(|s| s.borrow().iter().map(|(k, (shown, o))| (k.clone(), shown.clone(), *o)).collect())
+}
+
 /// A row's name, `None` for a separator.
 fn item_title(it: &Item) -> Option<String> {
     match it {
@@ -1633,7 +1685,7 @@ fn item_title(it: &Item) -> Option<String> {
 /// keys, case, and a trailing ellipsis): one of each pair goes, the classic one unless `prefer_classic`. Rows without a twin and
 /// separators always stay.
 fn twins(new: &[Option<String>], classic: &[Option<String>], prefer_classic: bool) -> (Vec<bool>, Vec<bool>) {
-    let plain = |s: &String| s.replace('&', "").trim().trim_end_matches("...").trim_end_matches('…').trim().to_lowercase();
+    let plain = |s: &String| plain_title(s);
     let n: Vec<Option<String>> = new.iter().map(|t| t.as_ref().map(plain).filter(|t| !t.is_empty())).collect();
     let c: Vec<Option<String>> = classic.iter().map(|t| t.as_ref().map(plain).filter(|t| !t.is_empty())).collect();
     let in_c = |t: &Option<String>| t.is_some() && c.contains(t);
@@ -1677,6 +1729,38 @@ mod terminal_tests {
         assert!(!can_open_terminal(Path::new("ftp://example.com/pub")));
         assert!(!can_open_terminal(Path::new(r"\\server")), "a server's list of shares");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod program_commands_tests {
+    use super::{Packaged, item_title, plain_title, with_packaged};
+    use crate::fluent_menu::{Item, MenuIcon, Pending};
+    use crate::settings::{MenuPrefs, ProgramCommands};
+    use std::rc::Rc;
+
+    fn titles(p: &Pending) -> Vec<String> {
+        match p {
+            Pending::Ready(v) => v.iter().map(|it| item_title(it).unwrap_or_else(|| "-".into())).collect(),
+            _ => vec!["(not ready)".into()],
+        }
+    }
+
+    #[test]
+    fn the_menu_lists_the_programs_commands_settings_asks_for() {
+        let new = || vec![Packaged { id: 0, title: "Bandizip".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new() }];
+        let classic = || Pending::Ready(Rc::new(vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::action("Extract here...", MenuIcon::None, |_, _| {})]));
+        let mut prefs = MenuPrefs::default();
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Bandizip", "-", "&Hashes", "Extract here..."]);
+        prefs.program_commands = ProgramCommands::NewMenu;
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Bandizip"]);
+        prefs.program_commands = ProgramCommands::Classic;
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["&Hashes", "Extract here..."]);
+        // hidden one by one, whatever their access keys and ellipsis
+        prefs.program_commands = ProgramCommands::Both;
+        prefs.hidden_commands = vec![plain_title("Hashes"), plain_title("bandizip")];
+        assert_eq!(titles(&with_packaged(new(), classic(), &prefs)), ["Extract here..."]);
+        assert_eq!(plain_title("E&xtract here…"), "extract here");
     }
 }
 

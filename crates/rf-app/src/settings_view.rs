@@ -15,8 +15,8 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, PlaceholderIconsPref, RendererPref, Settings, StartupPref,
-    ThemePref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, PlaceholderIconsPref, ProgramCommands, RendererPref,
+    Settings, StartupPref, ThemePref,
 };
 use crate::t;
 use crate::look::config::LookSettings;
@@ -1347,6 +1347,24 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ));
     v.push(card(
         p,
+        L::Layers,
+        t!("Programların komutları"),
+        Some(t!("Windows 11'in yeni menüsündekiler, klasik menüdekiler ya da ikisi birden. Klasik menünün tamamı Shift+sağ tıkla açılmaya devam eder.")),
+        dropdown(
+            "program-cmds",
+            p,
+            s.menu.program_commands,
+            vec![
+                (ProgramCommands::Both, t!("İkisi de").to_string()),
+                (ProgramCommands::NewMenu, t!("Yalnızca yeni menü").to_string()),
+                (ProgramCommands::Classic, t!("Yalnızca klasik menü").to_string()),
+            ],
+            |s, v| s.menu.program_commands = v,
+        ),
+    ));
+    v.push(hidden_commands_card(p, s));
+    v.push(card(
+        p,
         L::Menu,
         t!("Her zaman klasik Windows menüsü"),
         Some(t!("Sağ tık, rustyfiles'ın menüsü yerine Windows'un klasik menüsünü açar (Shift+sağ tıkın açtığı)")),
@@ -1449,6 +1467,67 @@ fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
         L::HardDrive,
         t!("Gizlenen sürücüler"),
         Some(t!("Gizlediğiniz sürücü kenar çubuğunda, Ana Sayfa'da ve adres çubuğunun sürücü listesinde görünmez; adresini yazarak yine açabilirsiniz. Explorer'ın gizlediği sürücüler burada da gizlidir.")),
+        row.into_any_element(),
+    )
+}
+
+/// Programs' commands left out of the right-click menu one by one: a button per command seen in a menu since rustyfiles started (and
+/// per command hidden, seen or not), pressed in while it is hidden; a click hides or shows it.
+fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
+    use crate::ctx_menu::CommandOrigin;
+    let mut all: Vec<(String, String, Option<CommandOrigin>)> = crate::ctx_menu::seen_commands().into_iter().map(|(k, shown, o)| (k, shown, Some(o))).collect();
+    for h in &s.menu.hidden_commands {
+        if !all.iter().any(|(k, _, _)| k == h) {
+            all.push((h.clone(), h.clone(), None));
+        }
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end();
+    if all.is_empty() {
+        row = row.child(div().text_sm().text_color(p.text_tertiary).child(t!("Henüz bir menü açılmadı")));
+    }
+    for (i, (key, shown, origin)) in all.into_iter().enumerate() {
+        let off = s.menu.hidden_commands.contains(&key);
+        let tip: SharedString = match origin {
+            Some(CommandOrigin::NewMenu) => t!("Windows 11'in yeni menüsünden").into(),
+            Some(CommandOrigin::Classic) => t!("Klasik menüden").into(),
+            None => t!("Gizli").into(),
+        };
+        row = row.child(
+            h_flex()
+                .id(("cmd-hide", i))
+                .h(px(28.))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .border_color(if off { p.accent } else { p.border })
+                .bg(p.hover)
+                .text_sm()
+                .when(off, |d| d.text_color(p.text_secondary))
+                .cursor_pointer()
+                .hover(|d| d.bg(p.pressed))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(px(14.)))
+                .child(div().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
+                .on_click(move |_, _, cx| {
+                    let key = key.clone();
+                    settings::update(cx, move |s| {
+                        if off {
+                            s.menu.hidden_commands.retain(|h| *h != key);
+                        } else if !s.menu.hidden_commands.contains(&key) {
+                            s.menu.hidden_commands.push(key);
+                        }
+                    })
+                }),
+        );
+    }
+    card(
+        p,
+        L::EyeOff,
+        t!("Gizlenen komutlar"),
+        Some(t!("Bir komuta tıklayınca sağ tık menüsünde gösterilmez; yeniden tıklayınca yine gösterilir. Burada rustyfiles açıldığından beri menülerde görülen komutlar ve gizlenenler var.")),
         row.into_any_element(),
     )
 }

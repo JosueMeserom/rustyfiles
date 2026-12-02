@@ -34,6 +34,17 @@ pub enum IconThemePref {
     Legacy,
 }
 
+/// Which programs' commands the right-click menu lists: those of Windows 11's new menu (packaged apps: Terminal, Notepad, NanaZip…),
+/// those of the classic menu (the shell extensions "Show more options" lists, Windows' own among them), or both, as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgramCommands {
+    #[default]
+    Both,
+    NewMenu,
+    Classic,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultView {
@@ -502,6 +513,11 @@ pub struct MenuPrefs {
     /// this on the classic entry is the one kept, else the new one, as Windows' own first menu shows it. A user on Discord,
     /// 2026-11-24: "Only one item should be present, and we need a switch to select the preference (classic vs. modern)".
     pub prefer_classic_commands: bool,
+    /// Which programs' commands are listed (Settings › Menu): both menus', Windows 11's new menu's, or the classic one's.
+    pub program_commands: ProgramCommands,
+    /// Programs' commands left out one by one (Settings › Menu › "Hidden commands"), by name: without access keys, a trailing
+    /// ellipsis or case, as `ctx_menu::plain_title` gives it.
+    pub hidden_commands: Vec<String>,
     /// A right click opens Windows' classic menu (the one Shift+right-click gives) instead of ours: for those who set Windows 11 to
     /// the classic menu everywhere (Discord, 2026-11-29).
     pub always_classic: bool,
@@ -537,6 +553,8 @@ impl Default for MenuPrefs {
             send_to: true,
             shell_submenu: true,
             prefer_classic_commands: false,
+            program_commands: ProgramCommands::Both,
+            hidden_commands: Vec::new(),
             always_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
