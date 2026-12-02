@@ -17,6 +17,7 @@ pub mod vfiles;
 pub mod complete;
 pub mod ctxmenu;
 pub mod extpin;
+pub mod menu_look;
 pub mod memory;
 pub mod menu_theme;
 pub mod default_fm;

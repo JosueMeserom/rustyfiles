@@ -39,6 +39,154 @@ pub enum MenuIcon {
     Mask(Arc<rf_win::ctxmenu::ShellIcon>),
     /// A colored dot (tags).
     Dot(Hsla),
+    /// A whole row painted by a shell extension (an owner-drawn item: Bandizip's archive preview, Honeyview's thumbnail): shown in
+    /// place of an icon and a label, as Explorer's menu shows it. Shared, as the extension may paint it again while the menu is
+    /// open (`ctx_menu`: what it shows was not ready yet).
+    Picture(PictureCell),
+}
+
+/// A picture row's picture, replaced when its extension paints it again.
+pub type PictureCell = Rc<RefCell<Picture>>;
+
+/// How far in, at most, a picture row's painting may start for it to be an icon put in the icons' column (menu pixels).
+const ICON_LEAD_MAX: f32 = 24.;
+
+/// A row an extension painted, in the menu's pixels.
+#[derive(Clone)]
+pub struct Picture {
+    pub image: Arc<RenderImage>,
+    pub w: f32,
+    pub h: f32,
+    /// Where its painting starts from the left (its icon, as a rule): put in the column of the other rows' icons.
+    pub ink_x: f32,
+    /// Its lines drawn again in the menu's own way, from what the extension drew (`rf_win::menu_look::Drawn`); empty: the
+    /// picture is shown as it was painted.
+    pub lines: Vec<DrawnLine>,
+    /// The icon a line of its own without one gets (the extension's, from a row of its own in the menu).
+    pub fallback_icon: Option<Arc<RenderImage>>,
+}
+
+/// A line of an extension's row as the menu draws it: indented as the extension indented it, with its icon in the icons' column and
+/// its text in the menu's font; or an image (a thumbnail) on a line of its own.
+#[derive(Clone)]
+pub struct DrawnLine {
+    pub indent: f32,
+    pub icon: Option<Arc<RenderImage>>,
+    pub text: Option<SharedString>,
+    /// Written centred across the row (Bandizip's "Opening…"): no icon, no indent.
+    pub centred: bool,
+    pub image: Option<(Arc<RenderImage>, f32, f32)>,
+}
+
+impl DrawnLine {
+    fn height(&self, m: &Metrics) -> f32 {
+        match &self.image {
+            Some((_, _, h)) => (h + 2. * PICTURE_PAD).max(m.row_h),
+            None => m.row_h,
+        }
+    }
+}
+
+/// An extension's drawing (device pixels) as the menu's lines (menu pixels at `scale`): each text a line, with the icon beside it on
+/// its left; each image a line; in the order they were drawn from the top, indented as far as they were from the line furthest left.
+fn drawn_lines(drawn: &[rf_win::menu_look::Drawn], row_w: i32, scale: f32, fallback: Option<&Arc<RenderImage>>, cx: &mut App) -> Vec<DrawnLine> {
+    use rf_win::menu_look::Drawn;
+    let is_icon = |p: &rf_win::ctxmenu::ShellIcon| p.width <= 32 && p.height <= 32;
+    let mut icons: Vec<(i32, i32, &rf_win::ctxmenu::ShellIcon)> =
+        drawn.iter().filter_map(|d| if let Drawn::Picture { x, y, picture } = d { is_icon(picture).then_some((*x, *y, picture)) } else { None }).collect();
+    // (top, where its icon column starts, the line)
+    let mut lines: Vec<(i32, Option<i32>, DrawnLine)> = Vec::new();
+    for d in drawn {
+        match d {
+            Drawn::Text { x, top, right, bottom, text, centred } => {
+                // its icon: on its line, the nearest on its left
+                let ix = icons
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (ix, iy, p))| *iy < *bottom && iy + p.height as i32 > *top && *ix < *x)
+                    .max_by_key(|(_, (ix, _, _))| *ix)
+                    .map(|(i, _)| i);
+                let icon = ix.map(|i| icons.remove(i));
+                // centred across the row, asked for (DT_CENTER) or placed so by the extension (Bandizip's "Opening…")
+                let middle = (x + right) / 2;
+                let centred = *centred || (icon.is_none() && *x > 32 && (middle - row_w / 2).abs() <= (row_w / 40).max(6));
+                // where its icon is, or would be: a text without one starts an icon's width and a pixel after it
+                let slot = icon.map(|(ix, _, _)| ix).unwrap_or(x - (16. * scale) as i32 - 1);
+                let line = DrawnLine {
+                    indent: 0.,
+                    icon: icon.and_then(|(_, _, p)| shell_icon(p, cx)),
+                    text: Some(text.trim().to_string().into()),
+                    centred,
+                    image: None,
+                };
+                lines.push(((top + bottom) / 2, (!centred).then_some(slot), line));
+            }
+            Drawn::Picture { x, y, picture } if !is_icon(picture) => {
+                if let Some(img) = shell_icon(picture, cx) {
+                    let line = DrawnLine {
+                        indent: 0.,
+                        icon: None,
+                        text: None,
+                        centred: false,
+                        image: Some((img, picture.width as f32 / scale, picture.height as f32 / scale)),
+                    };
+                    // (in the text's column, after the line's icon: not indented)
+                    lines.push((y + picture.height as i32 / 2, None, line));
+                }
+            }
+            _ => {}
+        }
+    }
+    let left = lines.iter().filter_map(|(_, slot, _)| *slot).min().unwrap_or(0);
+    for (_, slot, line) in lines.iter_mut() {
+        if let Some(slot) = slot {
+            line.indent = (*slot - left) as f32 / scale;
+        }
+    }
+    // in the order they stand from the top (by their middles: Honeyview's thumbnail starts higher than its title but is below it)
+    lines.sort_by_key(|(middle, _, _)| *middle);
+    let mut lines: Vec<DrawnLine> = lines.into_iter().map(|(_, _, l)| l).collect();
+    // the first line, the row's title (Bandizip's "Archive preview", Honeyview's "View with Honeyview"), takes the extension's own
+    // icon from its row in the menu, where there is one
+    if let Some(first) = lines.first_mut().filter(|l| !l.centred && l.image.is_none() && l.indent == 0.)
+        && let Some(icon) = fallback
+    {
+        first.icon = Some(icon.clone());
+    }
+    lines
+}
+
+impl Picture {
+    /// From a shell picture (device pixels, premultiplied BGRA), at the menus' scale.
+    pub fn of(
+        picture: &rf_win::ctxmenu::ShellIcon,
+        drawn: &[rf_win::menu_look::Drawn],
+        fallback_icon: Option<Arc<RenderImage>>,
+        cx: &mut App,
+    ) -> Option<Picture> {
+        let image = shell_icon(picture, cx)?;
+        let lines = drawn_lines(drawn, picture.width as i32, menu_scale(), fallback_icon.as_ref(), cx);
+        let scale = menu_scale();
+        let w = picture.width as usize;
+        let inked = |x: usize| picture.bgra.chunks_exact(4).skip(x).step_by(w).any(|px| px[3] > 0);
+        // where the painting starts, and its first piece (its icon, as a rule): an icon narrower than the icon box stands centred in
+        // it, as in the other rows, so the box's start is what lines up
+        let first = (0..w).find(|&x| inked(x)).unwrap_or(0);
+        let end = (first..w).find(|&x| !inked(x) && !inked((x + 1).min(w - 1))).unwrap_or(w);
+        let icon_box = 16. * scale;
+        let ink = if ((end - first) as f32) < icon_box { (first + end) as f32 / 2. - icon_box / 2. } else { first as f32 }.max(0.) / scale;
+        // (only a start near the left edge is an icon to line up; one further in is a text placed on its own, as Bandizip's
+        // centred "Opening…", and stays where it is)
+        let ink_x = if ink <= ICON_LEAD_MAX { ink } else { 0. };
+        Some(Picture { image, w: picture.width as f32 / scale, h: picture.height as f32 / scale, ink_x, lines, fallback_icon })
+    }
+}
+
+/// Draws the open menu again (a picture row's picture changed).
+pub fn refresh_open(cx: &mut App) {
+    if let Some(h) = host(cx) {
+        h.view.update(cx, |_, cx| cx.notify());
+    }
 }
 
 #[derive(Clone)]
@@ -158,6 +306,12 @@ impl Item {
     fn height(&self, m: &Metrics) -> f32 {
         match self {
             Item::Separator => m.sep_h,
+            Item::Action { icon: MenuIcon::Picture(cell), .. } => {
+                let pic = cell.borrow();
+                // as tall as its extension measured it, once, as a Windows menu does: Bandizip measures the room of its list (in the
+                // menu's rows) and paints in it, "Opening…" in the middle while it reads the archive, then the list
+                if pic.lines.is_empty() { (pic.h + 2. * PICTURE_PAD).max(m.row_h) } else { lines_room(&pic, m).1.max(m.row_h) }
+            }
             _ => m.row_h,
         }
     }
@@ -201,6 +355,91 @@ pub struct Menu {
 pub enum Pending {
     Ready(Rc<Vec<Item>>),
     Failed,
+}
+
+/// Above and below a picture row shown as it was painted (`MenuIcon::Picture`), and at its sides.
+const PICTURE_PAD: f32 = 2.;
+
+/// Where an extension's lines ([`DrawnLine`]) stand in the room it measured for its row (`pic.h`, measured once, as a Windows menu
+/// measures a row): the gap above the first line, and the row's height. See [`lines_frame`].
+fn lines_room(pic: &Picture, m: &Metrics) -> (f32, f32) {
+    let lines: f32 = pic.lines.iter().map(|l| l.height(m)).sum();
+    lines_frame(pic.h, lines, m.row_h, menu_scale())
+}
+
+/// The room an extension measured (`room`) is lines of the menu's row height (`row_h`: it measured with it, as `note_scale` hands
+/// it over) and a frame round them: Bandizip measures seven lines and 7 px, writes its first line 2 px down and leaves 5 below it.
+/// The frame is split evenly above and below the lines (`lines`, their height together), as a row's text is centred in it, in whole
+/// device pixels at `scale`: an odd frame gets one pixel more, the room is never made smaller than measured. The lines the extension
+/// left empty (an archive of two files, in its room for six) stay at the bottom, as it paints them. Gives the gap above the first
+/// line and the row's height.
+fn lines_frame(room: f32, lines: f32, row_h: f32, scale: f32) -> (f32, f32) {
+    let device = |v: f32| (v * scale).round() as i32;
+    let (room, lines) = (device(room).max(device(lines)), device(lines));
+    let frame = (room - lines) % device(row_h).max(1);
+    let even = frame + frame % 2;
+    (even as f32 / 2. / scale, (room - frame + even) as f32 / scale)
+}
+
+/// The scale of the window the last menu was opened from (as f32 bits): shell extensions paint owner-drawn rows in device pixels.
+static MENU_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// The scale of the window the last menu was opened from (1.0 before any).
+pub fn menu_scale() -> f32 {
+    f32::from_bits(MENU_SCALE.load(std::sync::atomic::Ordering::Relaxed)).max(0.5)
+}
+
+/// A row's padding at its leading edge, and the gap between its columns (`row_content`): where its icon's column starts.
+fn row_padding() -> f32 {
+    if crate::settings::compact_menus() { 8. } else { 12. }
+}
+
+/// [`note_scale`], from a window as it is drawn, when its scale, theme, text size or font changed since the last time: a menu can
+/// be built ahead of a right click (Settings › "Prepare the menu ahead"), before any opens from it.
+pub fn note_look(window: &Window, cx: &App) {
+    static LAST: std::sync::Mutex<Option<(u32, bool, bool, bool, u32, String)>> = std::sync::Mutex::new(None);
+    let key = (
+        window.scale_factor().to_bits(),
+        Palette::for_window(window).dark,
+        crate::settings::compact_menus(),
+        context_liquid(window, cx),
+        f32::from(window.rem_size()).to_bits(),
+        gpui_kit::component::theme::Theme::global(cx).font_family.to_string(),
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() != Some(&key) {
+        *last = Some(key);
+        note_scale(window, cx);
+    }
+}
+
+/// Notes the scale and the look of `window`, where menus open, for the rows shell extensions paint themselves: how wide, in device
+/// pixels, such a row is to be (one that takes the menu's width), and the font and colours they are to paint with
+/// (`rf_win::menu_look`: they ask Windows for the menu's, and are answered with ours).
+pub fn note_scale(window: &Window, cx: &App) {
+    let scale = window.scale_factor();
+    MENU_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let width = menu_w() - 2. * liquid::metrics(false).pad_x - row_padding();
+    rf_win::ctxmenu::set_picture_width((width * scale).round() as i32);
+    let p = Palette::for_window(window);
+    let colorref = |c: Hsla| {
+        let c = gpui_kit::Rgba::from(c);
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+        byte(c.r) | byte(c.g) << 8 | byte(c.b) << 16
+    };
+    let text_px = if crate::settings::compact_menus() { 12. } else { f32::from(rems(0.875).to_pixels(window.rem_size())) };
+    rf_win::menu_look::set_look(Some(rf_win::menu_look::MenuLook {
+        // (the theme's font: the window's text style can be gpui's own default when it is read here)
+        font: gpui_kit::component::theme::Theme::global(cx).font_family.to_string(),
+        font_px: (text_px * scale).round() as i32,
+        // (the rows of the look the file list's context menu has: an extension measures its row in them, `lines_frame`)
+        line_px: (liquid::metrics(context_liquid(window, cx)).row_h * scale).round() as i32,
+        icon_gap_px: (row_padding() * scale).round() as i32,
+        icon_px: (16. * scale).round() as i32,
+        text: colorref(p.text),
+        grey_text: colorref(p.text_tertiary),
+        back: colorref(p.card_bg),
+    }));
 }
 
 /// The menu's width: narrower with compact menus, whose text is smaller.
@@ -298,6 +537,14 @@ pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -
     show_ex(menu, pos, None, false, false, None, window, cx)
 }
 
+/// Whether a file list's context menu opened from `window` has the liquid look ([`show_context`]: the menu's material, the window's
+/// glass, the Explorer look).
+fn context_liquid(window: &Window, cx: &App) -> bool {
+    let s = cx.global::<crate::settings::Settings>();
+    let auto_liquid = crate::glass::liquid(crate::look::window::hwnd_of(window));
+    s.menu_material.resolve(auto_liquid, s.windows_file_explorer_theme, crate::settings::materials_available()).0
+}
+
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
@@ -335,6 +582,7 @@ fn show_ex(
     if host(cx).is_some() {
         close(window, cx);
     }
+    note_scale(window, cx);
     let material = cx.global::<crate::settings::Settings>().menu_material;
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
     let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available());
@@ -1278,6 +1526,58 @@ impl MenuView {
                 .items_center()
                 .child(div().h(px(1.)).flex_1().mx(px(m.sep_inset)).bg(p.divider))
                 .into_any_element(),
+            // a row a shell extension painted (Bandizip's archive preview, Honeyview's thumbnail): its picture, highlighted and
+            // clicked as any row
+            Item::Action { icon: MenuIcon::Picture(cell), enabled, .. } => {
+                let enabled = *enabled;
+                let pic = cell.borrow().clone();
+                // laid out as `row_content` lays a row out (its padding, the tick column when the level has one), with the start of
+                // the painting where the other rows' icons start
+                let lead = self.liquid && column;
+                let pad = row_padding();
+                div()
+                    .id(("mr", level * 1000 + ix))
+                    .h(px(item.height(&m)))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pl(px(pad))
+                    .gap(px(pad))
+                    .overflow_hidden()
+                    .when(!self.liquid, |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .on_hover(cx.listener(move |m, on: &bool, _, cx| {
+                        if *on {
+                            m.hover_row(level, ix, false, cx)
+                        }
+                    }))
+                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
+                    .when(pic.lines.is_empty() && lead, |d| d.child(div().w(px(liquid::TICK_COL)).ml(px(-6.)).flex_shrink_0()))
+                    .when(pic.lines.is_empty(), |d| {
+                        d.child(
+                            gpui_kit::img(pic.image.clone())
+                                .ml(px(-pic.ink_x))
+                                .w(px(pic.w))
+                                .h(px(pic.h))
+                                .flex_shrink_0()
+                                .when(!enabled, |d| d.opacity(0.45)),
+                        )
+                    })
+                    // drawn again in the menu's own way: each line as a row of the menu (its padding, icon column, font, colours)
+                    .when(!pic.lines.is_empty(), |d| {
+                        // (a text alone, centred, stays in the middle of the room; a list starts at the top, as the extension paints it,
+                        // below its share of the frame)
+                        let alone = pic.lines.iter().all(|l| l.centred);
+                        let (top, _) = lines_room(&pic, &m);
+                        d.pl_0().items_start().child(
+                            v_flex()
+                                .w_full()
+                                .h_full()
+                                .map(|d| if alone { d.justify_center() } else { d.pt(px(top)) })
+                                .children(pic.lines.iter().map(|l| drawn_line_row(l, &m, lead, enabled, p))),
+                        )
+                    })
+                    .into_any_element()
+            }
             Item::Action { label, icon, hint, enabled, checked, side, .. } => {
                 let enabled = *enabled;
                 let side = side_col.then(|| side.as_ref().filter(|_| enabled).map(|s| side_button(level, ix, s, p, cx)));
@@ -1534,6 +1834,8 @@ fn row_content(
             }
         }
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
+        // (a picture row is drawn whole by `render_row`)
+        MenuIcon::Picture(..) => div().into_any_element(),
     };
     // Compact menus: Windows' 12 px text, the label 36 px from the edge. A row's side button stands at its end, before the shortcut,
     // instead of in the leading column, which is then there only for the ticks of a level that has them.
@@ -1558,6 +1860,41 @@ fn row_content(
         .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))
         .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_secondary)))
         .into_any_element()
+}
+
+/// A line of an extension's row ([`DrawnLine`]) laid out as `row_content` lays out a row: its padding, the tick column when the
+/// level has one, the icon's column (after the line's indent), the text in the menu's size and colour.
+fn drawn_line_row(l: &DrawnLine, m: &Metrics, lead: bool, enabled: bool, p: &Palette) -> AnyElement {
+    let compact = crate::settings::compact_menus();
+    let pad = row_padding();
+    let color = if enabled { p.text } else { p.text_tertiary };
+    let row = h_flex()
+        .w_full()
+        .h(px(l.height(m)))
+        .flex_shrink_0()
+        .items_center()
+        .px(px(pad))
+        .gap(px(pad))
+        .map(|d| if compact { d.text_size(px(12.)) } else { d.text_sm() })
+        .text_color(color);
+    if l.centred {
+        return row.justify_center().children(l.text.clone()).into_any_element();
+    }
+    // the icon's column, moved in by the line's indent (a margin of its own: an empty box before it would add the row's gap too)
+    let icon_box = div()
+        .w(px(16.))
+        .ml(px(l.indent))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(l.icon.clone().map(|i| gpui_kit::img(i).size(px(16.)).when(!enabled, |d| d.opacity(0.45))));
+    let row = row.when(lead, |d| d.child(div().w(px(liquid::TICK_COL)).ml(px(-6.)).flex_shrink_0())).child(icon_box);
+    match &l.image {
+        // an image (a thumbnail) in the text's column
+        Some((img, w, h)) => row.child(gpui_kit::img(img.clone()).w(px(*w)).h(px(*h)).flex_shrink_0().when(!enabled, |d| d.opacity(0.45))).into_any_element(),
+        None => row.child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().children(l.text.clone())).into_any_element(),
+    }
 }
 
 /// A tooltip in a menu: with compact menus its text is the menu's 12 px, not the tooltips' usual 14.
@@ -1665,7 +2002,12 @@ impl MenuView {
         if self.liquid {
             // one capsule behind the rows (the list's first child), gliding from row to row
             if let Some(top) = self.capsule_top(lv, items, &m) {
-                list = list.child(liquid::highlight_capsule(top, &m, p.dark));
+                // as tall as its row (a shell extension's preview is taller than the others)
+                let row_h = match self.capsule_row(lv, items) {
+                    Capsule::Row(ix) => items.get(ix).map_or(m.row_h, |i| i.height(&m)),
+                    _ => m.row_h,
+                };
+                list = list.child(liquid::highlight_capsule_over(top, row_h, &m, p.dark));
             }
         }
         for (ix, item) in items.iter().enumerate() {
@@ -1867,6 +2209,24 @@ mod tests {
         assert_eq!(capsule_target(Some((0, 1)), &[4], 0, &items), Capsule::Row(4));
         // ... but a chosen row under the pointer wins
         assert_eq!(capsule_target(Some((0, 0)), &[4], 0, &items), Capsule::Row(0));
+    }
+
+    #[test]
+    fn an_extensions_frame_is_split_evenly_above_and_below_its_lines() {
+        use super::lines_frame;
+        let near = |(a, b): (f32, f32), (c, d): (f32, f32)| (a - c).abs() < 0.001 && (b - d).abs() < 0.001;
+        // Bandizip's preview at 100 %, in 24 px rows: seven lines and a frame of 7 px (2 above, 5 below as it paints it), made 8:
+        // 4 above and 4 below
+        assert!(near(lines_frame(175., 7. * 24., 24., 1.), (4., 176.)));
+        // the same room with an archive of two files (three lines, the rest of the room left empty, at the bottom), or "Opening…"
+        // alone: the same gap above and the same height, so the row keeps its height while the archive is read
+        assert!(near(lines_frame(175., 3. * 24., 24., 1.), (4., 176.)));
+        assert!(near(lines_frame(175., 24., 24., 1.), (4., 176.)));
+        // an even frame is split as it is; at 150 % the frame is in device pixels (36 px rows, 259 px measured: 7 px)
+        assert!(near(lines_frame(230., 7. * 32., 32., 1.), (3., 230.)));
+        assert!(near(lines_frame(259. / 1.5, 7. * 24., 24., 1.5), (4. / 1.5, 260. / 1.5)));
+        // lines taller than the room: nothing above them, and room for them
+        assert!(near(lines_frame(100., 120., 24., 1.), (0., 120.)));
     }
 
     #[test]

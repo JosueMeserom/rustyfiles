@@ -6371,6 +6371,8 @@ impl Drop for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // (the look the rows shell extensions paint are given, for a menu built before any opens: see `fluent_menu::note_look`)
+        crate::fluent_menu::note_look(window, cx);
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::start_mark("first render"));

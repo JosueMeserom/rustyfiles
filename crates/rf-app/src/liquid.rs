@@ -504,7 +504,14 @@ impl Glide {
 
 /// The capsule itself, `top` px from the top of the list's content, as wide as the content.
 pub fn highlight_capsule(top: f32, m: &Metrics, dark: bool) -> AnyElement {
-    div().absolute().left_0().right_0().top(px(top)).h(px(m.hl_h)).rounded_full().bg(highlight_fill(dark)).into_any_element()
+    highlight_capsule_over(top, m.row_h, m, dark)
+}
+
+/// [`highlight_capsule`] over a row `row_h` px high: a row taller than the others (a shell extension's preview) gets one as tall,
+/// with the same gap above and below it and the same round ends.
+pub fn highlight_capsule_over(top: f32, row_h: f32, m: &Metrics, dark: bool) -> AnyElement {
+    let h = row_h - (m.row_h - m.hl_h);
+    div().absolute().left_0().right_0().top(px(top)).h(px(h)).rounded(px(m.hl_h / 2.0)).bg(highlight_fill(dark)).into_any_element()
 }
 
 #[cfg(test)]
