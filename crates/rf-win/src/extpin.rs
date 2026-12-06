@@ -26,7 +26,7 @@ use windows::core::PCWSTR;
 static PINNED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
 /// The modules loaded in this process now.
-fn loaded() -> Vec<HMODULE> {
+pub(crate) fn loaded() -> Vec<HMODULE> {
     let size = std::mem::size_of::<HMODULE>();
     let mut mods = vec![HMODULE::default(); 512];
     unsafe {

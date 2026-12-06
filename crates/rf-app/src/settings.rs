@@ -755,6 +755,10 @@ pub struct MenuPrefs {
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
     pub prepare_on_hover: bool,
+    /// The rows programs paint themselves in their part of the menu (Bandizip's archive preview, Honeyview's thumbnail) are shown as
+    /// they paint them, in rustyfiles' look; they are painted in a helper process (`rf_win::menu_rows`). Off, as before: such a row
+    /// with text is a row of text, and one without is left out. Offered on x64 only.
+    pub painted_rows: bool,
     /// Show the "Open" item in the context menu.
     pub open: bool,
     /// Show the "Properties" item in the context menu.
@@ -794,6 +798,7 @@ impl Default for MenuPrefs {
             shift_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
+            painted_rows: false,
             open: true,
             properties: true,
             refresh: true,
@@ -3073,6 +3078,8 @@ impl Settings {
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
         // (before the tray icon is added at the start, so it is added with the chosen app icon and not swapped a moment later: issue 1721)
         rf_win::tray::set_icon_file(self.app_icon.as_deref());
+        // (the rows programs paint themselves in the context menu: painted by a helper process while this is on)
+        rf_win::menu_rows::set_enabled(self.menu.painted_rows);
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
         crate::cursor_blur::sync(self);

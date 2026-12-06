@@ -2701,11 +2701,40 @@ fn is_shells_send_to(it: &ShellItem, ours: &[String]) -> bool {
 }
 
 #[cfg(test)]
+mod extension_row_tests {
+    use super::{ShellItem, extension_row};
+    use rf_win::ctxmenu::ShellIcon;
+
+    fn row(id: u32, label: &str) -> ShellItem {
+        let icon = ShellIcon { width: 16, height: 16, bgra: vec![255; 16 * 16 * 4], monochrome: false };
+        ShellItem { id, label: label.into(), hint: None, mnemonic: None, verb: String::new(), icon: Some(icon), enabled: true, separator: false, children: vec![], deferred: None, painted: false }
+    }
+
+    // a row its extension paints itself
+    fn painted(id: u32) -> ShellItem {
+        ShellItem { painted: true, icon: None, ..row(id, "") }
+    }
+
+    #[test]
+    fn a_painted_row_takes_the_icon_of_its_extensions_rows_whose_ids_are_just_below() {
+        // Bandizip's preview of an archive, as the menu has it: Honeyview's row (the next run of ids) is as near above it
+        let items = [row(129, "Extract all"), row(128, "View with Honeyview"), row(121, "Extract here"), row(124, "Extract to another folder"), painted(126), row(113, "Scan with ESET")];
+        assert_eq!(extension_row(&items, 126).map(|r| r.label.as_str()), Some("Extract to another folder"));
+        // Honeyview's thumbnail of a picture, right after its own row
+        let items = [row(127, "Cast to device"), row(125, "Transform with Honeyview"), painted(126), row(122, "Compress to zip")];
+        assert_eq!(extension_row(&items, 126).map(|r| r.label.as_str()), Some("Transform with Honeyview"));
+        // nothing below: the nearest
+        let items = [row(140, "Far"), row(131, "Near"), painted(130)];
+        assert_eq!(extension_row(&items, 130).map(|r| r.label.as_str()), Some("Near"));
+    }
+}
+
+#[cfg(test)]
 mod send_to_tests {
     use super::{ShellItem, is_shells_send_to};
 
     fn item(label: &str, verb: &str, children: Vec<ShellItem>) -> ShellItem {
-        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children, deferred: None }
+        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children, deferred: None, painted: false }
     }
 
     #[test]
@@ -2821,12 +2850,31 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     .detach();
 }
 
+/// A row of the extension that painted row `id` itself, with a colour icon: Windows hands each extension a run of ids from where
+/// the one before it ended, so its rows have the ids just below its painted row's. The row with the nearest id below, else the
+/// nearest (Bandizip's preview is 126, its "Extract here" rows 121 to 124 and Honeyview's row, from the next run, 128).
+fn extension_row(items: &[ShellItem], id: u32) -> Option<&ShellItem> {
+    let with_icon = || items.iter().filter(|o| !o.painted && o.id > 0 && o.icon.as_ref().is_some_and(|i| !i.monochrome));
+    with_icon().filter(|o| o.id < id).max_by_key(|o| o.id).or_else(|| with_icon().min_by_key(|o| (i64::from(o.id) - i64::from(id)).abs()))
+}
+
 fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Item> {
     items
         .iter()
         .map(|it| {
             if it.separator {
                 return Item::Separator;
+            }
+            // a row its shell extension paints itself (Settings › Context menu): a helper process paints it (`rf_win::menu_rows`),
+            // and until its picture comes it is its text, if it has any
+            if it.painted {
+                // the icon a line without one gets: the extension's own, from a row of its own
+                let fallback = extension_row(items, it.id).and_then(|o| o.icon.as_ref()).and_then(|i| fluent_menu::shell_icon(i, cx));
+                let text_icon = it.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::None);
+                let cell: fluent_menu::PictureCell = Rc::new(std::cell::RefCell::new(fluent_menu::Picture::waiting(text_icon, fallback, cx)));
+                watch_picture(session, it.id, cell.clone(), cx);
+                let (id, me) = (it.id, me.clone());
+                return Item::action(it.label.clone(), MenuIcon::Picture(cell), move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled).mnemonic(it.mnemonic);
             }
             let icon = it.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::None);
             // a submenu the worker fills a moment later ("Cast to device"): "Loading…" if it is opened before
@@ -2844,6 +2892,74 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
             item
         })
         .collect()
+}
+
+/// How often the paintings the helper sends are looked for, and for how long after the menu was built: often at first (they come
+/// while the menu opens, and again when what a row shows is ready: Bandizip's list of a big archive), then less. The helper paints
+/// for as long (`rf_win::menu_rows`).
+const LOOK_FIRST: std::time::Duration = std::time::Duration::from_millis(40);
+const LOOK_FIRST_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+const LOOK_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+thread_local! {
+    /// The picture rows of each live menu session: (command id, its picture).
+    static PICTURE_ROWS: std::cell::RefCell<std::collections::HashMap<u64, Vec<(u32, fluent_menu::PictureCell)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Puts the paintings of picture row `id` of menu `session` in its place as the helper sends them (`rf_win::menu_rows::take`): the
+/// first, and each new one while the menu is open. The helper is started now that the menu is shown, and ended when it closes, or
+/// after `LOOK_FOR`.
+fn watch_picture(session: u64, id: u32, cell: fluent_menu::PictureCell, cx: &mut App) {
+    let first = PICTURE_ROWS.with(|r| {
+        let mut r = r.borrow_mut();
+        let rows = r.entry(session).or_default();
+        let first = rows.is_empty();
+        rows.retain(|(i, _)| *i != id);
+        rows.push((id, cell));
+        first
+    });
+    if !first {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // (starting a process, and ending it, off the interface thread)
+        cx.background_executor().spawn(async move { rf_win::menu_rows::begin(session) }).await;
+        let started = std::time::Instant::now();
+        let mut was_open = false;
+        while started.elapsed() < LOOK_FOR {
+            cx.background_executor().timer(if started.elapsed() < LOOK_FIRST_FOR { LOOK_FIRST } else { LOOK_EVERY }).await;
+            let open = cx.update(|cx| fluent_menu::is_open(cx));
+            // (closed after it was open: done; not open yet: it is about to)
+            if was_open && !open {
+                break;
+            }
+            was_open |= open;
+            let painted = rf_win::menu_rows::take(session);
+            if painted.is_empty() {
+                continue;
+            }
+            cx.update(|cx| {
+                let mut changed = false;
+                for p in painted {
+                    let cell = PICTURE_ROWS.with(|r| r.borrow().get(&session)?.iter().find(|(i, _)| *i == p.id).map(|(_, c)| c.clone()));
+                    let Some(cell) = cell else { continue };
+                    let fallback = cell.borrow().fallback_icon.clone();
+                    if let Some(pic) = fluent_menu::Picture::of(&p.picture, &p.drawn, fallback, cx) {
+                        *cell.borrow_mut() = pic;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    fluent_menu::refresh_open(cx);
+                }
+            });
+        }
+        PICTURE_ROWS.with(|r| r.borrow_mut().remove(&session));
+        cx.background_executor().spawn(async move { rf_win::menu_rows::stop(session) }).await;
+    })
+    .detach();
 }
 
 fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {

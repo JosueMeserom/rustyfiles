@@ -354,6 +354,10 @@ pub struct ShellItem {
     /// A submenu [`build_deferring`] left unfilled (the shell fills it when it opens, and that is slow: "Open with" took 70–210 ms):
     /// its items come from [`fill_deferred`] under this number.
     pub deferred: Option<u8>,
+    /// A row its extension paints itself (an owner-drawn item: Bandizip's archive preview, Honeyview's thumbnail), with the switch
+    /// on (`menu_rows`): a helper process paints it, and its picture comes later (`menu_rows::take`). Until then it is its text, if
+    /// it has any.
+    pub painted: bool,
 }
 
 /// At most this many submenus are left for later in one menu; any more are filled at once, as before.
@@ -373,6 +377,56 @@ struct Session {
     ext: Option<String>,
     /// The items the menu is for (none for a folder's background): "Open file location" reads a shortcut among them.
     items: Vec<PathBuf>,
+    /// The rows their extensions paint ([`ShellItem::picture`]), to be painted again ([`repaint_owner_drawn`]).
+    owner_drawn: Vec<OwnerDrawnRow>,
+}
+
+/// A row an extension paints: where it is and what it was given, to ask for its painting again.
+#[derive(Clone, Copy)]
+struct OwnerDrawnRow {
+    hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    id: u32,
+    data: usize,
+    min_height: i32,
+    /// Its size as its extension measured it when the menu was built: kept, as a Windows menu measures a row once.
+    size: (i32, i32),
+}
+
+thread_local! {
+    /// The owner-drawn rows `read_menu` painted while a menu was being read, for its session (in the helper: `menu_rows`).
+    static FOUND_OWNER_DRAWN: std::cell::RefCell<Vec<OwnerDrawnRow>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Their paintings, for [`take_painted`].
+    static PAINTED_NOW: std::cell::RefCell<Vec<crate::menu_rows::Painted>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The command ids of the rows `read_menu` listed for a helper to paint (in rustyfiles, with the switch on).
+    static FOUND_PAINTED_IDS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set while `build_ex` reads the menu again for the commands' states: an owner-drawn row is not painted again then.
+    static READING_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In the helper: the rows painted while the last menu was built on this thread.
+pub(crate) fn take_painted() -> Vec<crate::menu_rows::Painted> {
+    PAINTED_NOW.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
+/// In the helper: the rows of menu `session` that their extensions paint, painted again. An extension may paint a row before what it
+/// shows is ready (Bandizip's preview of a big archive says "Opening…" while it reads it) and paint it again when it is: Explorer's
+/// menu repaints it when the extension asks; the helper asks again while rustyfiles' menu is open (`menu_rows`). Call on the shell
+/// STA thread.
+pub(crate) fn repaint_owner_drawn(session: u64) -> anyhow::Result<Vec<crate::menu_rows::Painted>> {
+    SESSIONS.with(|v| {
+        let v = v.borrow();
+        let s = v.iter().find(|s| s.id == session).ok_or_else(|| anyhow::anyhow!("menu session expired"))?;
+        let cm3: Option<IContextMenu3> = s.cm.cast().ok();
+        let cm2: Option<IContextMenu2> = s.cm.cast().ok();
+        let mut out = Vec::new();
+        for row in &s.owner_drawn {
+            let mii = windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW { wID: row.id, dwItemData: row.data, ..Default::default() };
+            if let Some((picture, drawn)) = unsafe { owner_drawn_picture(cm3.as_ref(), cm2.as_ref(), row.hmenu, &mii, row.min_height, Some(row.size)) } {
+                out.push(crate::menu_rows::Painted { id: row.id, picture, drawn });
+            }
+        }
+        Ok(out)
+    })
 }
 
 impl Drop for Session {
@@ -661,13 +715,19 @@ fn query_flags(can_rename: bool, extended: bool, is_win11: bool) -> u32 {
     flags
 }
 
-fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+pub(crate) fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
     let (cm, can_rename, site) = context_menu_for(owner, target)?;
     unsafe {
         let hmenu = CreatePopupMenu()?;
         let is_win11 = crate::osver::is_win11();
         let flags = query_flags(can_rename, extended, is_win11);
-        if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags).ok() {
+        // (in the helper, in rustyfiles' look also while the handlers add their rows: one that reads the menu font then paints with
+        // that one)
+        let queried = match crate::menu_look::look().filter(|_| crate::menu_rows::mode() == crate::menu_rows::Mode::Here) {
+            Some(l) => crate::menu_look::painting(&l, || cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags)),
+            None => cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags),
+        };
+        if let Err(e) = queried.ok() {
             let _ = DestroyMenu(hmenu);
             return Err(e.into());
         }
@@ -679,7 +739,15 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         // some PCs those rows stayed grey in rustyfiles while File Explorer's menu had them working (issues 1713, 1793).
         init_submenu(cm3.as_ref(), cm2.as_ref(), hmenu, 0);
         let mut deferred = Vec::new();
+        FOUND_OWNER_DRAWN.with(|f| f.borrow_mut().clear());
+        PAINTED_NOW.with(|f| f.borrow_mut().clear());
+        FOUND_PAINTED_IDS.with(|f| f.borrow_mut().clear());
         let mut items = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, defer.then_some(&mut deferred));
+        // (what this reading found: reading the menu again below, for the commands' states, neither paints those rows again nor
+        // counts them twice)
+        let owner_drawn = FOUND_OWNER_DRAWN.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        let to_paint = FOUND_PAINTED_IDS.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        READING_AGAIN.with(|r| r.set(true));
         // A command asked for with CMF_ASYNCVERBSTATE is put in greyed out and gets its real state a moment later, from the
         // handler's own thread, on the live menu: File Explorer shows the menu long enough to see it, a menu read once does not.
         // Notepad++'s "Edit with Notepad++" stayed grey this way on some PCs (issues 1713, 1793, 2599). Poll in short steps and
@@ -696,6 +764,8 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
                 apply_states(&mut items, &fresh);
             }
         }
+        READING_AGAIN.with(|r| r.set(false));
+        FOUND_PAINTED_IDS.with(|f| f.borrow_mut().clear());
         let ext = open_with_ext(target);
         if let Some(ext) = &ext {
             unplate_app_icons(&mut items, ext);
@@ -703,7 +773,11 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         // the handlers are loaded now: keep them loaded (a handler unloaded under its own objects ends the process, issue 605)
         crate::extpin::pin_loaded();
         let id = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        keep_session(Session { id, cm, site, dir: working_dir(target), hmenu, deferred, ext, items: target_items(target) });
+        keep_session(Session { id, cm, site, dir: working_dir(target), hmenu, deferred, ext, items: target_items(target), owner_drawn });
+        // the rows their extensions paint, painted by a helper once the menu is shown (`menu_rows`)
+        if !to_paint.is_empty() {
+            crate::menu_rows::note(id, target, extended, defer, to_paint);
+        }
         Ok((id, items))
     }
 }
@@ -936,12 +1010,53 @@ unsafe fn read_menu(
                 separator: true,
                 children: Vec::new(),
                 deferred: None,
+                painted: false,
             });
             continue;
         }
         let raw = String::from_utf16_lossy(&buf[..(mii.cch as usize).min(buf.len())]);
         let (label, hint, mnemonic) = parse_label(&raw);
-        if label.is_empty() || mii.fType.contains(MFT_OWNERDRAW) && label.is_empty() {
+        // An owner-drawn item is painted by its handler. Without text, or taller than a row of text, it is a picture of the
+        // handler's own (Bandizip's archive preview, Honeyview's thumbnail with its name): with the switch on (`menu_rows`), the
+        // handler is asked to paint it into a picture, the way Explorer's menu asks it to paint it on screen, and that is shown in
+        // its place. That is done in a helper process: here the row is only listed, and the helper paints it. One it does not paint
+        // is read as before (left out without text). An owner-drawn item of a row's height with text, drawn so only for its icon, is
+        // read as any other.
+        if mii.fType.contains(MFT_OWNERDRAW) && mii.hSubMenu.is_invalid() && (1..=0x7FFF).contains(&mii.wID) {
+            let id = mii.wID;
+            match crate::menu_rows::mode() {
+                crate::menu_rows::Mode::Off => {}
+                crate::menu_rows::Mode::Helper => {
+                    FOUND_PAINTED_IDS.with(|f| f.borrow_mut().push(id));
+                    out.push(ShellItem {
+                        id,
+                        label,
+                        hint,
+                        mnemonic,
+                        verb: verb_of(cm, (id - 1) as usize),
+                        icon: unsafe { item_icon(&mii) },
+                        enabled: !mii.fState.contains(MFS_DISABLED),
+                        separator: false,
+                        children: Vec::new(),
+                        deferred: None,
+                        painted: true,
+                    });
+                    continue;
+                }
+                crate::menu_rows::Mode::Here if !READING_AGAIN.with(|r| r.get()) => {
+                    let min_height = if label.is_empty() { 1 } else { TALL_OWNER_DRAWN };
+                    if let Some((picture, drawn)) = unsafe { owner_drawn_picture(cm3, cm2, hmenu, &mii, min_height, None) } {
+                        let size = (picture.width as i32, picture.height as i32);
+                        FOUND_OWNER_DRAWN.with(|f| f.borrow_mut().push(OwnerDrawnRow { hmenu, id, data: mii.dwItemData, min_height, size }));
+                        PAINTED_NOW.with(|f| f.borrow_mut().push(crate::menu_rows::Painted { id, picture, drawn }));
+                        continue;
+                    }
+                }
+                // (read again for the states: as any other row)
+                crate::menu_rows::Mode::Here => {}
+            }
+        }
+        if label.is_empty() {
             continue;
         }
         let mut children = Vec::new();
@@ -969,6 +1084,7 @@ unsafe fn read_menu(
                     separator: false,
                     children: Vec::new(),
                     deferred: Some(k),
+                    painted: false,
                 });
                 continue;
             }
@@ -997,9 +1113,317 @@ unsafe fn read_menu(
             separator: false,
             children,
             deferred: None,
+            painted: false,
         });
     }
     out
+}
+
+/// An owner-drawn item with text this tall or taller is a picture of its handler's (Honeyview's thumbnail and name), not a row of
+/// text with an icon: a menu row is some 22-32 px high.
+const TALL_OWNER_DRAWN: i32 = 48;
+
+/// The width, in pixels, of the menu the owner-drawn pictures go into (see [`set_picture_width`]).
+static PICTURE_WIDTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(300);
+
+/// Sets the width rustyfiles' menu gives the pictures of owner-drawn items whose handler takes the menu's width (Bandizip's
+/// preview measures itself 0 wide: in a Windows menu that is as wide as the menu). Pixels.
+pub fn set_picture_width(px: i32) {
+    PICTURE_WIDTH.store(px.clamp(120, 1024), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn picture_width() -> i32 {
+    PICTURE_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The picture the handler of owner-drawn item `mii` (in `hmenu`) paints for it, asked the way a menu window asks on screen: its size
+/// with `WM_MEASUREITEM`, then the painting with `WM_DRAWITEM`, both through `IContextMenu3::HandleMenuMsg2` as Explorer forwards
+/// them. It paints into a bitmap in memory, with the menu's font and colours selected, twice: over black and over white. Where the
+/// two differ the handler left the background, so the picture comes out with its own transparency (premultiplied BGRA, as
+/// [`ShellIcon`]) and sits on any menu, light or dark. `None` when the handler does not answer or paints nothing.
+unsafe fn owner_drawn_picture(
+    cm3: Option<&IContextMenu3>,
+    cm2: Option<&IContextMenu2>,
+    hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW,
+    min_height: i32,
+    // its size from the first time (painted again: not measured again, as Windows' menu measures a row once)
+    measured: Option<(i32, i32)>,
+) -> Option<(ShellIcon, Vec<crate::menu_look::Drawn>)> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_MENUTEXT, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
+        CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetSysColor, HGDIOBJ, ReleaseDC,
+        SelectObject, SetBkColor, SetTextColor,
+    };
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODA_DRAWENTIRE, ODS_FLAGS, ODT_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let send = |msg: u32, lp: LPARAM| -> bool {
+        unsafe {
+            if let Some(c3) = cm3 {
+                let mut res = LRESULT(0);
+                c3.HandleMenuMsg2(msg, WPARAM(0), lp, Some(&mut res)).is_ok()
+            } else if let Some(c2) = cm2 {
+                c2.HandleMenuMsg(msg, WPARAM(0), lp).is_ok()
+            } else {
+                false
+            }
+        }
+    };
+    // rustyfiles' menu's look, when it has one: the handler asks Windows for the menu's font and colours, and is answered with ours
+    // while it measures and paints (`menu_look`)
+    let look = crate::menu_look::look();
+    let as_ours = |f: &mut dyn FnMut() -> bool| match &look {
+        Some(l) => crate::menu_look::painting(l, f),
+        None => f(),
+    };
+    let (w, h) = match measured {
+        Some(size) => size,
+        None => {
+            let mut mis = MEASUREITEMSTRUCT { CtlType: ODT_MENU, CtlID: 0, itemID: mii.wID, itemWidth: 0, itemHeight: 0, itemData: mii.dwItemData };
+            if !as_ours(&mut || send(WM_MEASUREITEM, LPARAM(&mut mis as *mut _ as isize))) {
+                return None;
+            }
+            // a width of 0 is the menu's own width (a menu is as wide as its widest row): the width rustyfiles' menu has
+            (if mis.itemWidth == 0 { picture_width() } else { mis.itemWidth as i32 }, mis.itemHeight as i32)
+        }
+    };
+    if !(1..=1024).contains(&w) || !(min_height.max(1)..=1024).contains(&h) {
+        return None;
+    }
+    let len = (w * h * 4) as usize;
+    let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+    let font = unsafe {
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+            .ok()
+            .map(|_| {
+                // (the device context gets the same font, for a handler that paints with the one it is handed)
+                if let Some(l) = &look {
+                    ncm.lfMenuFont.lfHeight = -l.font_px.max(1);
+                    ncm.lfMenuFont.lfFaceName = [0; 32];
+                    for (d, c) in ncm.lfMenuFont.lfFaceName.iter_mut().zip(l.font.encode_utf16().take(31)) {
+                        *d = c;
+                    }
+                }
+                CreateFontIndirectW(&ncm.lfMenuFont)
+            })
+    };
+    let drawn: std::cell::RefCell<Vec<crate::menu_look::Drawn>> = std::cell::RefCell::new(Vec::new());
+    // one painting over `bg`, as the rows of its bitmap (recorded, in rustyfiles' look)
+    let paint_as = |bg: COLORREF| -> Option<Vec<u8>> {
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+            let old_font = font.map(|f| SelectObject(dc, HGDIOBJ(f.0)));
+            let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+            let brush = CreateSolidBrush(bg);
+            FillRect(dc, &rc, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            SetBkColor(dc, bg);
+            SetTextColor(dc, COLORREF(look.as_ref().map_or_else(|| GetSysColor(COLOR_MENUTEXT), |l| l.text)));
+            let dis = DRAWITEMSTRUCT {
+                CtlType: ODT_MENU,
+                CtlID: 0,
+                itemID: mii.wID,
+                itemAction: ODA_DRAWENTIRE,
+                itemState: ODS_FLAGS(0),
+                hwndItem: HWND(hmenu.0),
+                hDC: dc,
+                rcItem: rc,
+                itemData: mii.dwItemData,
+            };
+            // in rustyfiles' look, what it draws is recorded too, to be drawn again in the menu's own way
+            let painted = match &look {
+                Some(l) => {
+                    let (painted, d) = crate::menu_look::recording(l, w, || send(WM_DRAWITEM, LPARAM(&dis as *const _ as isize)));
+                    *drawn.borrow_mut() = d;
+                    painted
+                }
+                None => send(WM_DRAWITEM, LPARAM(&dis as *const _ as isize)),
+            };
+            let _ = GdiFlush();
+            let out = painted.then(|| std::slice::from_raw_parts(bits as *const u8, len).to_vec());
+            if let Some(f) = old_font {
+                SelectObject(dc, f);
+            }
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            out
+        }
+    };
+    let paint = |bg: COLORREF| paint_as(bg);
+    // In rustyfiles' look the handler paints on the menu's own background, whose pixels are then cleared: its text's softened edges
+    // are already mixed with the right colour. In Windows' look it paints twice, over black and over white, and the difference
+    // gives the picture its transparency (it fills its own background with Windows' grey: that stays).
+    let bgra = match &look {
+        Some(l) => paint(COLORREF(l.back)).map(|px| clear_colour(px, l.back)),
+        None => paint(COLORREF(0x000000)).zip(paint(COLORREF(0xFFFFFF))).and_then(|(black, white)| matte(&black, &white)),
+    };
+    if let Some(f) = font {
+        let _ = unsafe { DeleteObject(HGDIOBJ(f.0)) };
+    }
+    let bgra = bgra?;
+    let drawn = drawn.take();
+    // What was painted some other way (Bandizip's logo and Honeyview's icon and thumbnail are written into their bitmaps' pixels):
+    // the painted pixels no recorded text or picture accounts for, in pieces, each cut out of the painting as a picture of its own.
+    // Too many pieces: the row keeps its picture.
+    let mut drawn = drawn;
+    let bgra = bgra;
+    if !drawn.is_empty()
+        && let Some(l) = &look
+    {
+        use crate::menu_look::Drawn;
+        let pieces = unexplained_pieces(&bgra, w, h, &drawn);
+        let texts: Vec<(i32, i32, i32, i32)> =
+            drawn.iter().filter_map(|d| if let Drawn::Text { x, top, right, bottom, .. } = d { Some((*x, *top, *right, *bottom)) } else { None }).collect();
+        let small_piece = |p: &(i32, i32, i32, i32)| p.2 - p.0 <= 32 && p.3 - p.1 <= 32;
+        // where an icon written into the pixels ends before a text (Honeyview writes its icon after its title, and keeps what it
+        // painted the first time): kept, so its title is moved as it is written the next time (`menu_look::draw_text`)
+        for d in &drawn {
+            if let Drawn::Text { x, top, bottom, text, .. } = d
+                && let Some(icon) = pieces.iter().filter(|p| small_piece(p) && p.1 < *bottom && p.3 > *top && p.2 <= x + 2).max_by_key(|p| p.2)
+            {
+                // (an icon narrower than the menu's icon box stands centred in it, as in rustyfiles' rows: the gap starts at the box)
+                let right = ((icon.0 + icon.2 + l.icon_px) / 2).max(icon.2);
+                // learned where it was written as the handler wrote it (moved there already: nothing new)
+                if *x < right + l.icon_gap_px - 1 {
+                    crate::menu_look::learn(text, right, *x);
+                }
+            }
+        }
+        let small = |p: &(i32, i32, i32, i32)| p.2 - p.0 <= 32 && p.3 - p.1 <= 32;
+        let crosses = |p: &(i32, i32, i32, i32), t: &(i32, i32, i32, i32)| p.0 < t.2 && p.2 > t.0 && p.1 < t.3 && p.3 > t.1;
+        // an image a text lies over (Honeyview writes its title over its thumbnail): drawn again, the two would be set apart
+        let overlaid = pieces.iter().any(|p| !small(p) && texts.iter().any(|t| crosses(p, t)));
+        if pieces.len() <= MAX_PIECES && !overlaid {
+            for (x0, y0, x1, y1) in pieces {
+                drawn.push(Drawn::Picture { x: x0, y: y0, picture: cut(&bgra, w, x0, y0, x1, y1) });
+            }
+        } else {
+            // shown as it painted itself: its texts were moved as it wrote them, after an icon of its own, to the gap rustyfiles'
+            // rows keep (`menu_look::draw_text`); a handler keeps the painting it made the first time (Honeyview), so this one it is
+            drawn.clear();
+        }
+    }
+    Some((ShellIcon { width: w as u32, height: h as u32, bgra, monochrome: false }, drawn))
+}
+
+/// More pieces than this left over from a row's recording, and it is shown as its picture.
+const MAX_PIECES: usize = 8;
+
+/// The painted pixels of `bgra` (`w` × `h`) outside every recorded text (its real extent) and picture, gathered in pieces (pixels
+/// within 2 px of each other are one piece; a few stray pixels are left out): each piece's box, right and bottom edges excluded.
+fn unexplained_pieces(bgra: &[u8], w: i32, h: i32, drawn: &[crate::menu_look::Drawn]) -> Vec<(i32, i32, i32, i32)> {
+    use crate::menu_look::Drawn;
+    let boxes: Vec<(i32, i32, i32, i32)> = drawn
+        .iter()
+        .map(|d| match d {
+            Drawn::Text { x, top, right, bottom, .. } => (*x - 2, *top, *right + 2, *bottom),
+            Drawn::Picture { x, y, picture } => (*x, *y, x + picture.width as i32, y + picture.height as i32),
+        })
+        .collect();
+    let (wu, hu) = (w.max(0) as usize, h.max(0) as usize);
+    let mut left = vec![false; wu * hu];
+    for (i, px) in bgra.chunks_exact(4).enumerate().take(wu * hu) {
+        let (x, y) = ((i % wu) as i32, (i / wu) as i32);
+        left[i] = px[3] > 0 && !boxes.iter().any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b);
+    }
+    let mut seen = vec![false; wu * hu];
+    let mut pieces = Vec::new();
+    for start in 0..wu * hu {
+        if !left[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![start];
+        let (mut x0, mut y0, mut x1, mut y1, mut count) = (i32::MAX, i32::MAX, 0, 0, 0usize);
+        while let Some(i) = stack.pop() {
+            let (x, y) = ((i % wu) as i32, (i / wu) as i32);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            count += 1;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    let j = ny as usize * wu + nx as usize;
+                    if left[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if count >= 6 {
+            pieces.push((x0, y0, x1, y1));
+        }
+    }
+    pieces
+}
+
+/// The part (`x0`..`x1`, `y0`..`y1`) of a painting `w` pixels wide, as a picture of its own.
+fn cut(bgra: &[u8], w: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> ShellIcon {
+    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+    for y in y0..y1 {
+        let from = ((y * w + x0) * 4) as usize;
+        out.extend_from_slice(&bgra[from..from + ((x1 - x0) * 4) as usize]);
+    }
+    ShellIcon { width: (x1 - x0) as u32, height: (y1 - y0) as u32, bgra: out, monochrome: false }
+}
+
+/// A painting's BGRA rows, opaque, with the pixels of colour `c` (a COLORREF) made transparent.
+pub(crate) fn clear_colour(mut px: Vec<u8>, c: u32) -> Vec<u8> {
+    let (r, g, b) = ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
+    for p in px.chunks_exact_mut(4) {
+        if p[0] == b && p[1] == g && p[2] == r {
+            p.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            p[3] = 255;
+        }
+    }
+    px
+}
+
+/// The picture of a painting made twice, over black (`black`) and over white (`white`), both BGRA rows: a pixel's alpha is how little
+/// the background showed through it (255 less the largest difference of its channels), and its colour is the one over black, which
+/// is the colour already multiplied by that alpha. `None` when every pixel came out transparent: nothing was painted.
+fn matte(black: &[u8], white: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; black.len()];
+    let mut any = false;
+    for ((o, b), wh) in out.chunks_exact_mut(4).zip(black.chunks_exact(4)).zip(white.chunks_exact(4)) {
+        let through = (0..3).map(|c| wh[c].saturating_sub(b[c])).max().unwrap_or(255);
+        let a = 255 - through;
+        // (premultiplied: no channel above the alpha)
+        o[0] = b[0].min(a);
+        o[1] = b[1].min(a);
+        o[2] = b[2].min(a);
+        o[3] = a;
+        any |= a > 0;
+    }
+    any.then_some(out)
 }
 
 /// Whether `sub`, not yet opened, holds only the one item the shell puts in a submenu it fills when it opens: an item with the
@@ -1285,7 +1709,7 @@ mod tests {
     }
 
     fn leaf(id: u32, verb: &str, enabled: bool) -> ShellItem {
-        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None }
+        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None, painted: false }
     }
 
     #[test]
@@ -1956,5 +2380,53 @@ mod background_cascading_menus {
         let (nested_children, ext_children) = rx.recv().unwrap().unwrap();
         assert_eq!(nested_children, vec!["Classic Child One"]);
         assert_eq!(ext_children, vec!["Extended Child One"]);
+    }
+}
+
+#[cfg(test)]
+mod owner_drawn_tests {
+    use super::{clear_colour, cut, matte, unexplained_pieces};
+    use crate::menu_look::Drawn;
+
+    #[test]
+    fn what_no_recording_accounts_for_comes_out_in_pieces() {
+        // 100 × 40 px: a text recorded at 30..90 on the first 20 rows, its ink there; a 16 × 16 icon at (2, 2) and a 40 × 15 image at
+        // (30, 22) painted some other way
+        let (w, h) = (100usize, 40usize);
+        let mut px = vec![0u8; w * h * 4];
+        let mut ink = |x0: usize, y0: usize, x1: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px[(y * w + x) * 4 + 3] = 255;
+                }
+            }
+        };
+        ink(30, 4, 90, 16);
+        ink(2, 2, 18, 18);
+        ink(30, 22, 70, 37);
+        let text = Drawn::Text { x: 30, top: 0, right: 90, bottom: 20, text: "a".into(), centred: false };
+        let mut pieces = unexplained_pieces(&px, w as i32, h as i32, &[text]);
+        pieces.sort();
+        assert_eq!(pieces, [(2, 2, 18, 18), (30, 22, 70, 37)]);
+        let icon = cut(&px, w as i32, 2, 2, 18, 18);
+        assert_eq!((icon.width, icon.height), (16, 16));
+        assert!(icon.bgra.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn the_menus_background_goes_and_the_painting_stays() {
+        // two pixels: the menu's background (0x2C2C2C, as a COLORREF) and white text, both as GDI leaves them (alpha 0)
+        let px = vec![0x2C, 0x2C, 0x2C, 0, 0xFF, 0xFF, 0xFF, 0];
+        assert_eq!(clear_colour(px, 0x002C_2C2C), vec![0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 255]);
+    }
+
+    #[test]
+    fn a_painting_over_black_and_white_gives_its_transparency() {
+        // background (black over black, white over white), an opaque red, and a half-covered grey
+        let black = [0, 0, 0, 0, 0, 0, 200, 0, 60, 60, 60, 0];
+        let white = [255, 255, 255, 0, 0, 0, 200, 0, 188, 188, 188, 0];
+        assert_eq!(matte(&black, &white), Some(vec![0, 0, 0, 0, 0, 0, 200, 255, 60, 60, 60, 127]));
+        // nothing painted
+        assert_eq!(matte(&[0, 0, 0, 0], &[255, 255, 255, 0]), None);
     }
 }

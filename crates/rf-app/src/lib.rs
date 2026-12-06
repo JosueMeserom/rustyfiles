@@ -876,6 +876,11 @@ pub fn main() {
     if video_thumb_helper::is_arg(std::env::args().nth(1).as_deref()) {
         std::process::exit(video_thumb_helper::run());
     }
+    // `--menu-rows-helper`: the process that paints the rows shell extensions paint themselves in a context menu, nothing else
+    // (see rf_win::menu_rows): no window, no settings, no logging; it talks on stdin and stdout and ends with them
+    if rf_win::menu_rows::is_arg(std::env::args().nth(1).as_deref()) {
+        std::process::exit(rf_win::menu_rows::helper_main());
+    }
     // `--audio-helper <file> ...`: one audio file converted in a process of its own, nothing else (see convert_audio)
     if convert_audio::is_arg(std::env::args().nth(1).as_deref()) {
         let rest: Vec<String> = std::env::args().skip(2).collect();

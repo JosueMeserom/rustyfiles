@@ -23,6 +23,8 @@ pub mod complete;
 pub mod ctxmenu;
 pub mod cursor_blur;
 pub mod extpin;
+pub mod menu_look;
+pub mod menu_rows;
 pub mod memory;
 pub mod menu_theme;
 pub mod default_fm;
