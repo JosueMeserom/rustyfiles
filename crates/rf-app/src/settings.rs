@@ -757,6 +757,10 @@ pub struct MenuPrefs {
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
     pub prepare_on_hover: bool,
+    /// Milliseconds a right click waits for Windows' items (the shell's and the programs' commands) before the menu opens, so that
+    /// it opens once, complete and at its size, as Explorer's does, instead of growing as they come; Windows' busy pointer shows
+    /// meanwhile. 0 opens it at once, as before; when they take longer, it opens with what it has and they join it as now.
+    pub wait_for_shell_ms: u32,
     /// Show the "Open" item in the context menu.
     pub open: bool,
     /// Show the "Properties" item in the context menu.
@@ -796,6 +800,7 @@ impl Default for MenuPrefs {
             shift_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
+            wait_for_shell_ms: 0,
             open: true,
             properties: true,
             refresh: true,

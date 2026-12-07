@@ -1142,6 +1142,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Yer imleri çubuğunu gizle", "Hide the bookmarks bar"),
     ("Menüyü önceden hazırla", "Prepare the menu ahead"),
     ("İşaretçi bir öğenin üzerinde durunca menüsü arka planda hazırlanır; sağ tık onu hemen açar. Windows'un kabuk uzantıları sağ tıklanmayan öğeler için de çalışır.", "When the pointer rests on an item, its menu is built in the background, so that a right click opens it at once. Windows' shell extensions then run for items never right-clicked too."),
+    ("Windows'un öğelerini bekle", "Wait for Windows' items"),
+    ("Sağ tık menüsü Windows'un ve programların komutlarını bekler ve tam açılır, Dosya Gezgini'ninki gibi (imleç meşgul, en fazla 1,5 saniye). Kapalıyken hemen açılır, sonra büyür.", "The right-click menu waits for Windows' and the programs' commands and opens complete, as File Explorer's does (busy pointer, 1.5 s at most). Off, it opens at once, then grows."),
     ("Klasör boyutlarını Everything'den al", "Folder sizes from Everything"),
     ("Everything açıksa ve klasör boyutlarını dizinliyorsa (Seçenekler › Dizinler › Klasör boyutunu dizinle), klasör boyutları diski taramadan onun dizininden gelir. Everything'in bilmediği klasörler yalnızca «Klasör boyutlarını hesapla» açıkken ya da elle istendiğinde ölçülür.", "When Everything is running and indexes folder sizes (Options › Indexes › Index folder size), folder sizes come from its index, without walking the disk. Folders it does not know are measured only with \"Calculate folder sizes\" on, or when asked for."),
     ("Varsayılan", "Default"),

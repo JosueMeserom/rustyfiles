@@ -2418,6 +2418,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İşaretçi bir öğenin üzerinde durunca menüsü arka planda hazırlanır; sağ tık onu hemen açar. Windows'un kabuk uzantıları sağ tıklanmayan öğeler için de çalışır.")),
         sw("prepare-menu", p, s.menu.prepare_on_hover, |s, v| s.menu.prepare_on_hover = v),
     ));
+    v.push(card(
+        p,
+        L::Timer,
+        t!("Windows'un öğelerini bekle"),
+        Some(t!("Sağ tık menüsü Windows'un ve programların komutlarını bekler ve tam açılır, Dosya Gezgini'ninki gibi (imleç meşgul, en fazla 1,5 saniye). Kapalıyken hemen açılır, sonra büyür.")),
+        sw("wait-menu", p, s.menu.wait_for_shell_ms > 0, |s, v| s.menu.wait_for_shell_ms = if v { 1500 } else { 0 }),
+    ));
 
     part_at(v.len(), Sub::Scrolling);
     v.push(section(p, t!("Kaydırma")));
