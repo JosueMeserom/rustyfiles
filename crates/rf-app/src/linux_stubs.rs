@@ -7,6 +7,7 @@ pub mod gpui_platform_windows {
     pub static KEEP_ACTIVE_LOOK: AtomicBool = AtomicBool::new(false);
     pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(true);
     pub fn set_frame_dark(_dark: Option<bool>) {}
+    pub fn set_busy_cursor(_on: bool) {}
 
     pub mod dnd_hint {
         pub const NONE: u32 = 0;
