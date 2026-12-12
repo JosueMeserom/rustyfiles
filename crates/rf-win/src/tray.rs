@@ -50,6 +50,8 @@ enum Cmd {
     Show(Labels),
     Hide,
     Notify { title: String, body: String },
+    /// The icon file changed ([`set_icon_file`]).
+    Icon,
 }
 
 struct Tray {
@@ -59,6 +61,8 @@ struct Tray {
 }
 
 static TRAY: OnceLock<Tray> = OnceLock::new();
+/// The icon the user chose for rustyfiles (Settings > Appearance > App icon, issue 1721); empty: the program's own.
+static ICON_FILE: Mutex<String> = Mutex::new(String::new());
 const WM_CMD: u32 = WM_APP + 21;
 const WM_TRAY: u32 = WM_APP + 22;
 const ICON_ID: u32 = 1;
@@ -116,6 +120,19 @@ pub fn hide() {
     post(Cmd::Hide);
 }
 
+/// The icon the user chose for rustyfiles (`None`: the program's own): on the icon now if it is shown, and whenever it is added
+/// later. Before the tray has been used nothing is started for it, and the same icon again changes nothing (it comes with every
+/// change of the settings).
+pub fn set_icon_file(file: Option<&str>) {
+    let file = file.map(str::trim).unwrap_or_default().to_string();
+    if std::mem::replace(&mut *ICON_FILE.lock(), file.clone()) == file {
+        return;
+    }
+    if TRAY.get().is_some() {
+        post(Cmd::Icon);
+    }
+}
+
 /// A notification (toast) from rustyfiles. Respects Focus Assist / quiet hours.
 pub fn notify(title: &str, body: &str) {
     post(Cmd::Notify { title: title.to_string(), body: body.to_string() });
@@ -129,6 +146,11 @@ fn copy_into(dst: &mut [u16], s: &str) {
 
 fn app_icon() -> HICON {
     unsafe {
+        let file = ICON_FILE.lock().clone();
+        // (one that cannot be read: the program's own)
+        if let Some(icon) = (!file.is_empty()).then(|| crate::app_icon::icon_at(Some(&file), GetSystemMetrics(SM_CXSMICON))).flatten() {
+            return icon;
+        }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         // resource id 1 = the app icon (rustyfiles.rc)
@@ -197,6 +219,16 @@ fn run_commands(hwnd: HWND) {
             Cmd::Hide => {
                 STATE.with(|s| s.borrow_mut().0 = None);
                 remove_icon(hwnd);
+            }
+            Cmd::Icon => {
+                if STATE.with(|s| s.borrow().1) {
+                    let mut nid = base(hwnd);
+                    nid.uFlags = NIF_ICON;
+                    nid.hIcon = app_icon();
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
+                }
             }
             Cmd::Notify { title, body } => {
                 let temporary = ensure_icon(hwnd, "rustyfiles") && STATE.with(|s| s.borrow().0.is_none());

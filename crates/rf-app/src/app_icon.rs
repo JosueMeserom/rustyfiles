@@ -35,6 +35,9 @@ pub fn reapply(icon: Option<String>) {
 }
 
 fn write(icon: Option<String>) {
+    // the open windows too (issue 1721): a running window's taskbar button is not a shortcut. (The tray icon follows the setting
+    // in `Settings::apply_side_effects`.)
+    rf_win::app_icon::set_on_windows(icon.as_deref());
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
         let n = rf_win::app_icon::apply(icon.as_deref());
