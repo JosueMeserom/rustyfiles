@@ -375,6 +375,8 @@ pub struct MenuView {
     /// Keyboard highlight: (level, index).
     hl: Option<(usize, usize)>,
     first_shell: Option<futures::channel::oneshot::Sender<()>>,
+    /// The lazy submenus `first_shell` still waits for: Windows' rows, or every one of the menu's ([`wait_until_complete`]).
+    waits_for: Vec<&'static str>,
     /// Set for a menu that did not wait for Windows' rows: what "Show more options" does when none came ([`show_context_at_once`]).
     classic: Option<Run>,
     pending: std::collections::HashMap<&'static str, Pending>,
@@ -453,6 +455,8 @@ struct HostState {
     /// menu's own handlers never has to read the view being updated.
     restore: Option<FocusHandle>,
     waiting: bool,
+    /// How long it waits, when that is not [`SHELL_WAIT`]: Windows' busy pointer shows meanwhile ([`wait_until_complete`]).
+    wait: Option<Duration>,
     popup: bool,
     /// Opened without taking the foreground (the hooked Alt+Tab switcher over a full-screen
     /// game): its windows show without activation, and the watches must not treat another
@@ -584,6 +588,7 @@ fn show_ex(
         open: Vec::new(),
         hl: None,
         first_shell: None,
+        waits_for: vec!["more"],
         classic,
         pending: Default::default(),
         pending_since: Default::default(),
@@ -617,7 +622,7 @@ fn show_ex(
         let m = view.read(cx);
         m.classic.is_none() && (has_shell_row(&m.root) || m.held.contains_key("more"))
     };
-    let state = HostState { main, view: view.clone(), restore, waiting, popup: false, passive, wins: Default::default(), on_dismiss: Default::default() };
+    let state = HostState { main, view: view.clone(), restore, waiting, wait: None, popup: false, passive, wins: Default::default(), on_dismiss: Default::default() };
     if waiting {
         // A worker's answer can already be in hand while the menu still has only our rows. Creating the window now would
         // show that short menu for one frame, then open another one higher up the screen (issue 1998).
@@ -626,12 +631,20 @@ fn show_ex(
         cx.set_global(Host(Some(state)));
         let pending = view.entity_id();
         let active = window.is_window_active();
-        let timeout = cx.background_executor().timer(SHELL_WAIT);
+        let asked = Instant::now();
         cx.spawn(async move |cx| {
+            // (read here, after the caller is done: `wait_until_complete` may have made it longer)
+            let wait = cx.update(|cx| host(cx).filter(|h| h.view.entity_id() == pending).and_then(|h| h.wait)).unwrap_or(SHELL_WAIT);
+            let timeout = cx.background_executor().timer(wait.saturating_sub(asked.elapsed()));
             let _ = futures::future::select(rows, timeout).await;
             cx.update(|cx| {
                 let Some(state) = host(cx).filter(|h| h.waiting && h.view.entity_id() == pending) else { return };
                 cx.set_global(Host(None));
+                if state.wait.is_some() {
+                    gpui_platform_windows::set_busy_cursor(false);
+                    let late = &state.view.read(cx).waits_for;
+                    log::info!("menu: opens {} ms after the click, still without {late:?}", asked.elapsed().as_millis());
+                }
                 let dismissed = state.on_dismiss.clone();
                 let shown = main.update(cx, |_, window, cx| {
                     let show = state.passive || !active || window.is_window_active();
@@ -651,6 +664,36 @@ fn show_ex(
         present_menu(state, window, cx);
     }
     view
+}
+
+/// Makes `view`, a menu that was just opened and waits for Windows' rows, wait up to `wait` for all its lazy submenus ("Open with" and
+/// "Send to" come on threads of their own), so that it opens once, complete and at its size, as File Explorer's does. Windows' busy
+/// pointer shows meanwhile, and a press or Escape drops the menu ([`drop_waited`]).
+pub fn wait_until_complete(view: &Entity<MenuView>, wait: Duration, cx: &mut App) {
+    let Some(state) = host(cx).filter(|h| h.waiting && h.view == *view) else { return };
+    view.update(cx, |m, _| m.waits_for = lazy_keys(m.root.iter().chain(m.held.values())));
+    cx.set_global(Host(Some(HostState { wait: Some(wait), ..state })));
+    gpui_platform_windows::set_busy_cursor(true);
+}
+
+/// A press or Escape in `window` while its menu waits with the busy pointer: that menu never opens. (File Explorer's window is frozen
+/// meanwhile, and the press closes the menu the moment it opens.) False when no menu of its waits so.
+pub fn drop_waited(window: &mut Window, cx: &mut App) -> bool {
+    let waits = host(cx).is_some_and(|h| h.waiting && h.wait.is_some() && h.main == window.window_handle());
+    if waits {
+        close(window, cx);
+    }
+    waits
+}
+
+/// The keys of the lazy submenus among `items`.
+fn lazy_keys<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<&'static str> {
+    items
+        .filter_map(|item| match item {
+            Item::Sub { items: Sub::Pending { key, .. }, .. } => Some(*key),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether the first level can still get rows after it opened: the shell is late, and its rows go into the menu itself or bring the
@@ -686,7 +729,7 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
         let wins = state.wins.clone();
         let in_submenu = !cx.global::<crate::settings::Settings>().menu.effective_inline_more();
         view.update(cx, |m, _| {
-            let late_shell = m.first_shell.take().is_some() || m.classic.is_some();
+            let late_shell = (m.first_shell.take().is_some() && m.waits_for.contains(&"more")) || m.classic.is_some();
             let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
             m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width });
         });
@@ -964,6 +1007,9 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
     let Some(h) = host(cx) else { return };
     cx.set_global(Host(None));
     if h.waiting {
+        if h.wait.is_some() {
+            gpui_platform_windows::set_busy_cursor(false);
+        }
         // (closed while it waited, by a window that is no longer in front: as above)
         if !window.is_window_active() {
             cx.defer(move |cx| tell_dismissed(&h.on_dismiss, cx));
@@ -1587,7 +1633,8 @@ impl MenuView {
             self.skip_to_selectable(1, cx);
         }
         // The task runs after this update, so inline_pending and the other rows in the same batch are included.
-        if key == "more" && let Some(ready) = self.first_shell.take() {
+        self.waits_for.retain(|k| *k != key);
+        if self.waits_for.is_empty() && let Some(ready) = self.first_shell.take() {
             let _ = ready.send(());
         }
         // Nothing came for a submenu that has nothing else to show: its row goes, rather than opening on "No other options"
@@ -2648,6 +2695,21 @@ mod tests {
         }
         assert!(!has_shell_row(&[row]));
         assert!(SHELL_WAIT <= std::time::Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_menu_that_opens_complete_waits_for_each_of_its_lazy_submenus() {
+        use super::{Sub, lazy_keys};
+        let sub = |items| Item::Sub { label: "Sub".into(), icon: MenuIcon::None, hint: None, mnemonic: None, click: None, items };
+        let rows = [
+            Item::action("Open", MenuIcon::None, |_, _| {}),
+            sub(Sub::Pending { key: "openwith", fallback: None }),
+            sub(Sub::Items(std::rc::Rc::new(Vec::new()))),
+            sub(Sub::Pending { key: "sendto", fallback: None }),
+        ];
+        let held = sub(Sub::Pending { key: "more", fallback: None });
+        assert_eq!(lazy_keys(rows.iter().chain(std::iter::once(&held))), ["openwith", "sendto", "more"]);
+        assert!(lazy_keys(rows[..1].iter()).is_empty());
     }
 
     #[test]

@@ -17305,6 +17305,10 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                // (a right click still waiting for Windows' items: Escape is for its menu)
+                if crate::fluent_menu::drop_waited(window, cx) {
+                    return;
+                }
                 // an open convert ring takes Esc for itself: it goes away and the selection stays (it is what the ring was opened for)
                 if this.ring.escape() {
                     cx.notify();

@@ -1380,6 +1380,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Menüde hangi komutların görüneceği", "Which commands appear in the menu"),
     ("Sıkıştır / Çıkar", "Compress / Extract"),
     ("Kabuk uzantılarını alt menüye taşı", "Move shell extensions to a submenu"),
+    ("Windows'un öğelerini bekle", "Wait for Windows' items"),
+    ("Kabuk uzantıları menünün sonunda listelenirken menü onları bekler ve tam açılır, Dosya Gezgini'ninki gibi (meşgul imleç, en fazla 1,5 saniye). Kapalıyken hemen açılır, onlar gelince büyür.", "While shell extensions are listed at the end of the menu, it waits for them and opens complete, as File Explorer's does (busy pointer, 1.5 seconds at most). Off, it opens at once and grows when they come."),
     ("Dönüştürme halkası", "Convert ring"),
     ("Halkayı açan tıklama", "Open the ring with"),
     ("Bir tuş seçilince tek başına orta tıklama burada da öteki dosyalardaki işini yapar. Sürüklenen dosyalar halkayı her durumda açar.", "With a key chosen, a wheel click alone does here what it does on any other file. Dragged files open the ring either way."),

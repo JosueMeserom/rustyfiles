@@ -1011,6 +1011,10 @@ pub struct MenuPrefs {
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
     pub prepare_on_hover: bool,
+    /// Milliseconds a right click in the file list waits for Windows' items (the shell's and the programs' commands) when they are
+    /// listed in the menu itself, so that it opens once, complete and at its size, as File Explorer's does. When they take longer it
+    /// opens with what it has. 0: it opens after the usual moment and grows when they come (issue 1998).
+    pub wait_for_shell_ms: u32,
     /// Show the "Open" item in the context menu.
     pub open: bool,
     /// In the File Explorer look "Open" has a line icon like the other rows, not the file's or folder's own (issue 6427). Off by
@@ -1070,6 +1074,7 @@ impl Default for MenuPrefs {
             shift_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
+            wait_for_shell_ms: 0,
             open: true,
             open_plain_icon: false,
             properties: true,

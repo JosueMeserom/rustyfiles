@@ -359,8 +359,15 @@ impl FolderView {
         // well, no harm)
         let by_name = crate::archive_view::is_browsable_path_by_name;
         let in_archive = if background { by_name(&dir) } else { items.iter().any(|p| p.parent().is_some_and(by_name)) };
-        let menu_view = if inline_more || in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows) {
-            fluent_menu::show_context_holding(menu, pos, "more", window, cx)
+        let no_rows = in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows);
+        let menu_view = if inline_more || no_rows {
+            let view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
+            // Settings › Menu › "Wait for Windows' items": up to that long, not a moment (issue 1998)
+            let wait = cx.global::<crate::settings::Settings>().menu.wait_for_shell_ms;
+            if wait > 0 && !no_rows {
+                fluent_menu::wait_until_complete(&view, std::time::Duration::from_millis(wait.into()), cx);
+            }
+            view
         } else {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };

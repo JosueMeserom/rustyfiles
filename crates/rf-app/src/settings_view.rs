@@ -3878,6 +3878,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken diğer uygulamaların öğeleri menünün sonunda listelenir.")),
         sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
     ));
+    v.push(card(
+        p,
+        L::Timer,
+        t!("Windows'un öğelerini bekle"),
+        Some(t!("Kabuk uzantıları menünün sonunda listelenirken menü onları bekler ve tam açılır, Dosya Gezgini'ninki gibi (meşgul imleç, en fazla 1,5 saniye). Kapalıyken hemen açılır, onlar gelince büyür.")),
+        sw("wait-menu", p, s.menu.wait_for_shell_ms > 0, |s, v| s.menu.wait_for_shell_ms = if v { 1500 } else { 0 }),
+    ));
     v.push(hidden_commands_card(p, s));
     v.push(section(p, t!("Görünüm")));
     // the icon buttons' row as ordinary rows (2026-12-14)

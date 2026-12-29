@@ -16890,6 +16890,7 @@ impl Render for Workspace {
                     move |_, _, window, _| {
                         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
+                                crate::fluent_menu::drop_waited(window, cx);
                                 press(ev, window, cx);
                             }
                         });
