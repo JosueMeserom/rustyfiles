@@ -1481,6 +1481,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Yer imleri çubuğunu gizle", "Hide the bookmarks bar"),
     ("Yer imleri çubuğunu göster", "Show the bookmarks bar"),
     ("Menüyü önceden hazırla", "Prepare the menu ahead"),
+    ("Programların kendi çizdiği satırlar", "Rows programs paint themselves"),
+    ("Bandizip'in arşiv önizlemesi ya da Honeyview'un küçük resmi gibi, programların menüde kendi çizdiği satırlar rustyfiles'ın görünümünde gösterilir. Ayrı bir işlemde çizilirler: orada bir sorun çıkarsa yalnızca bu satırlar eksik kalır.", "Rows programs paint themselves in the menu, such as Bandizip's archive preview or Honeyview's thumbnail, are shown in rustyfiles' look. They are painted in a separate process: if something goes wrong there, only these rows are missing."),
     ("İşaretçi bir öğenin üzerinde durunca menüsü arka planda hazırlanır; sağ tık onu hemen açar. Windows'un kabuk uzantıları sağ tıklanmayan öğeler için de çalışır.", "Prepares an item's menu in the background when you hover over it, so a right click opens it at once. Windows' shell extensions also run for items you never right-click."),
     ("Klasör boyutlarını Everything'den al", "Folder sizes from Everything"),
     ("Everything açıksa ve klasör boyutlarını dizinliyorsa (Seçenekler › Dizinler › Klasör boyutunu dizinle), klasör boyutları diski taramadan onun dizininden gelir. Everything'in bilmediği klasörler yalnızca «Klasör boyutlarını hesapla» açıkken ya da elle istendiğinde ölçülür.", "When Everything is running and indexes folder sizes (Options › Indexes › Index folder size), folder sizes come from its index, without walking the disk. Folders it does not know are measured only with \"Calculate folder sizes\" on, or when asked for."),

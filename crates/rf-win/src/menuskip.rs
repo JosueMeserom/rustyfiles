@@ -93,7 +93,7 @@ fn stand_in(clsid: &GUID) -> windows::core::Result<u32> {
 
 /// Brings this thread's stand-ins in line with [`LEFT_OUT`]. A class object counts on the thread that registered it only, so every
 /// thread that builds a menu does this first.
-fn leave_out() {
+pub(crate) fn leave_out() {
     let wanted = LEFT_OUT.lock().clone();
     STAND_INS.with(|s| {
         let mut s = s.borrow_mut();
@@ -113,6 +113,16 @@ fn leave_out() {
             }
         }
     });
+}
+
+/// The extensions left out of the menu this thread has just built.
+pub(crate) fn left_out_here() -> Vec<GUID> {
+    STAND_INS.with(|s| s.borrow().iter().map(|(clsid, _)| *clsid).collect())
+}
+
+/// In the helper of `menu_rows`: leaves out `list` from the menus built from now on.
+pub(crate) fn set_left_out(list: Vec<GUID>) {
+    *LEFT_OUT.lock() = list;
 }
 
 /// What is being waited for.

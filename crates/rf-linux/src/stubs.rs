@@ -210,6 +210,7 @@ pub mod ctxmenu {
         pub separator: bool,
         pub children: Vec<ShellItem>,
         pub deferred: Option<u8>,
+        pub painted: bool,
     }
 
     #[derive(Clone)]
@@ -272,6 +273,7 @@ pub mod ctxmenu {
     pub fn show_simple(_owner: isize, _pt: (i32, i32), _extras: &[ExtraItem]) -> Option<u32> {
         None
     }
+    pub fn set_picture_width(_px: i32) {}
 }
 
 pub mod default_fm {
@@ -866,6 +868,45 @@ pub mod localized {
     pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
     pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
     pub fn warm<I: IntoIterator<Item = PathBuf>>(_dirs: I) -> usize { 0 }
+}
+
+pub mod menu_look {
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MenuLook {
+        pub font: String,
+        pub font_px: i32,
+        pub text: u32,
+        pub grey_text: u32,
+        pub line_px: i32,
+        pub icon_gap_px: i32,
+        pub icon_px: i32,
+        pub back: u32,
+    }
+    #[derive(Clone)]
+    pub enum Drawn {
+        Text { x: i32, top: i32, right: i32, bottom: i32, text: String, centred: bool },
+        Picture { x: i32, y: i32, picture: super::ctxmenu::ShellIcon },
+    }
+    pub fn set_look(_look: Option<MenuLook>) {}
+    pub fn look() -> Option<MenuLook> { None }
+}
+
+pub mod menu_rows {
+    use super::ctxmenu::ShellIcon;
+    use super::menu_look::Drawn;
+    pub const ARG: &str = "--menu-rows-helper";
+    pub struct Painted {
+        pub id: u32,
+        pub picture: ShellIcon,
+        pub drawn: Vec<Drawn>,
+    }
+    pub fn set_enabled(_on: bool) {}
+    pub const fn available() -> bool { false }
+    pub fn begin(_session: u64) {}
+    pub fn take(_session: u64) -> Vec<Painted> { Vec::new() }
+    pub fn stop(_session: u64) {}
+    pub fn is_arg(_first: Option<&str>) -> bool { false }
+    pub fn helper_main() -> i32 { 0 }
 }
 
 pub mod menu_theme {

@@ -1011,6 +1011,10 @@ pub struct MenuPrefs {
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
     pub prepare_on_hover: bool,
+    /// The rows programs paint themselves in their part of the menu (Bandizip's archive preview, Honeyview's thumbnail) are shown as
+    /// they paint them, in rustyfiles' look; they are painted in a helper process (`rf_win::menu_rows`). Off, as before: such a row
+    /// with text is a row of text, and one without is left out. Offered on x64 only.
+    pub painted_rows: bool,
     /// Show the "Open" item in the context menu.
     pub open: bool,
     /// In the File Explorer look "Open" has a line icon like the other rows, not the file's or folder's own (issue 6427). Off by
@@ -1070,6 +1074,7 @@ impl Default for MenuPrefs {
             shift_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
+            painted_rows: false,
             open: true,
             open_plain_icon: false,
             properties: true,

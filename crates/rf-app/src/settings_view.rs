@@ -3941,6 +3941,16 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("İşaretçi bir öğenin üzerinde durunca menüsü arka planda hazırlanır; sağ tık onu hemen açar. Windows'un kabuk uzantıları sağ tıklanmayan öğeler için de çalışır.")),
         sw("prepare-menu", p, s.menu.prepare_on_hover, |s, v| s.menu.prepare_on_hover = v),
     ));
+    // (x64 only: see rf_win::menu_rows::available)
+    if rf_win::menu_rows::available() {
+        v.push(card(
+            p,
+            L::Image,
+            t!("Programların kendi çizdiği satırlar"),
+            Some(t!("Bandizip'in arşiv önizlemesi ya da Honeyview'un küçük resmi gibi, programların menüde kendi çizdiği satırlar rustyfiles'ın görünümünde gösterilir. Ayrı bir işlemde çizilirler: orada bir sorun çıkarsa yalnızca bu satırlar eksik kalır.")),
+            sw("painted-rows", p, s.menu.painted_rows, |s, v| s.menu.painted_rows = v),
+        ));
+    }
 
     // Mouse and touchpad (design 1.9.3, M20): the scrolling switch, and Ctrl+wheel and the pinch from Layout and sorting, where
     // people did not look for what a mouse does

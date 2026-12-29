@@ -47,6 +47,8 @@ impl SettingsExt for Settings {
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
         // (before the tray icon is added at the start, so it is added with the chosen app icon and not swapped a moment later: issue 1721)
         rf_win::tray::set_icon_file(self.app_icon.as_deref());
+        // (the rows programs paint themselves in the context menu: painted by a helper process while this is on)
+        rf_win::menu_rows::set_enabled(self.menu.painted_rows);
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
         CATCH_EXPLORER_WINDOWS.store(self.catch_explorer_windows, Ordering::Relaxed);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
